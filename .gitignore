@@ -1,0 +1,19 @@
+# Build artifacts & compiled binaries
+build/
+runtime/missing_frameworks/
+runtime/*.dylib
+runtime/src/fw_*.m
+runtime/src/fw_*.c
+runtime/src/catarsis_symbols.m
+tools/cf2dyldinfo
+*.o
+*.dylib
+*.app/
+*.dmg
+
+# Logs & OS files
+logs/
+*.log
+.DS_Store
+__pycache__/
+*.pyc

@@ -1,0 +1,203 @@
+#!/usr/bin/env python3
+"""
+catarsis — Zero-patch macOS 11-15 app compatibility runner for macOS 10.15 Catalina.
+
+Usage:
+  catarsis [options] <App.app | /path/to/binary> [-- app args...]
+
+Options:
+  --flat          Force DYLD_FORCE_FLAT_NAMESPACE=1 (auto-detected by default)
+  --no-flat       Disable DYLD_FORCE_FLAT_NAMESPACE
+  --gpu           Do not auto-add --disable-gpu for Electron/Chromium apps
+  --sandbox       Do not auto-add --no-sandbox for Electron/Chromium apps
+  --spoof-os VER  Caller-aware OS version spoof (e.g. 14.5.0)
+  --debug         Enable verbose Catarsis runtime diagnostics
+  --dry-run       Print the environment & command without executing
+"""
+import argparse
+import os
+import plistlib
+import struct
+import subprocess
+import sys
+
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+RUNTIME_DIR = os.path.join(ROOT_DIR, "runtime")
+MISSING_FW_DIR = os.path.join(RUNTIME_DIR, "missing_frameworks")
+SYMBOLS_DYLIB = os.path.join(RUNTIME_DIR, "libcatarsis_symbols.dylib")
+INJECT_DYLIB = os.path.join(RUNTIME_DIR, "libcatarsis_inject.dylib")
+
+
+def resolve_target(target):
+    target = os.path.abspath(os.path.expanduser(target))
+    if not os.path.exists(target):
+        sys.exit(f"catarsis: not found: {target}")
+    app_bundle = None
+    exe = target
+    if os.path.isdir(target) and target.endswith(".app"):
+        app_bundle = target
+        plist_path = os.path.join(target, "Contents", "Info.plist")
+        if not os.path.isfile(plist_path):
+            sys.exit(f"catarsis: missing Info.plist in {target}")
+        with open(plist_path, "rb") as f:
+            pl = plistlib.load(f)
+        cf_exe = pl.get("CFBundleExecutable")
+        if not cf_exe:
+            sys.exit(f"catarsis: Info.plist missing CFBundleExecutable in {target}")
+        exe = os.path.join(target, "Contents", "MacOS", cf_exe)
+        if not os.path.isfile(exe):
+            sys.exit(f"catarsis: executable not found: {exe}")
+    elif os.path.isdir(target):
+        sys.exit(f"catarsis: directory is not a .app bundle: {target}")
+    return app_bundle, exe
+
+
+def check_x86_64(exe):
+    """Return (has_x86_64, archs_list) by inspecting Mach-O / FAT header."""
+    with open(exe, "rb") as f:
+        header = f.read(4096)
+    if len(header) < 8:
+        return True, ["script"]
+    magic = struct.unpack(">I", header[:4])[0]
+    if magic in (0xCAFEBABE, 0xCAFEBABF):
+        nfat = struct.unpack(">I", header[4:8])[0]
+        archs = []
+        off = 8
+        stride = 20 if magic == 0xCAFEBABE else 32
+        for _ in range(min(nfat, 16)):
+            cputype = struct.unpack(">I", header[off:off + 4])[0]
+            if cputype == 0x01000007:
+                archs.append("x86_64")
+            elif cputype == 0x0100000C:
+                archs.append("arm64")
+            else:
+                archs.append(f"0x{cputype:x}")
+            off += stride
+        return ("x86_64" in archs), archs
+    magic_le = struct.unpack("<I", header[:4])[0]
+    if magic_le == 0xFEEDFACF:
+        cputype = struct.unpack("<I", header[4:8])[0]
+        if cputype == 0x01000007:
+            return True, ["x86_64"]
+        elif cputype == 0x0100000C:
+            return False, ["arm64"]
+        return False, [f"0x{cputype:x}"]
+    return True, ["other"]
+
+
+def detect_bundle_traits(app_bundle, exe):
+    """Detect Electron/Chromium, custom allocators (libmozglue), and minOS."""
+    is_electron = False
+    has_mozglue = False
+    needs_flat = True
+
+    if app_bundle:
+        fw_dir = os.path.join(app_bundle, "Contents", "Frameworks")
+        macos_dir = os.path.join(app_bundle, "Contents", "MacOS")
+        if os.path.isdir(fw_dir):
+            items = set(os.listdir(fw_dir))
+            if "Electron Framework.framework" in items or "Chromium Embedded Framework.framework" in items:
+                is_electron = True
+        if os.path.isdir(macos_dir):
+            items = set(os.listdir(macos_dir))
+            if "libmozglue.dylib" in items or "XUL" in items:
+                has_mozglue = True
+                needs_flat = False
+
+    # If it's a pure Catalina-targeted binary (minos <= 10.15) without Electron,
+    # avoid flat namespace unless explicitly requested.
+    if not is_electron and not has_mozglue:
+        try:
+            out = subprocess.check_output(
+                ["otool", "-arch", "x86_64", "-l", exe],
+                stderr=subprocess.DEVNULL,
+            ).decode("utf-8", "ignore")
+            for line in out.splitlines():
+                line = line.strip()
+                if line.startswith("minos "):
+                    ver = line.split()[1]
+                    parts = [int(x) for x in ver.split(".")[:2]]
+                    if parts[0] == 10 and parts[1] <= 15:
+                        needs_flat = False
+                    break
+        except Exception:
+            pass
+
+    return is_electron, has_mozglue, needs_flat
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="catarsis",
+        description="Run untouched modern macOS 11-15 x86_64 apps on macOS 10.15 Catalina.",
+    )
+    parser.add_argument("--flat", action="store_true", help="Force DYLD_FORCE_FLAT_NAMESPACE=1")
+    parser.add_argument("--no-flat", action="store_true", help="Disable DYLD_FORCE_FLAT_NAMESPACE")
+    parser.add_argument("--gpu", action="store_true", help="Keep GPU enabled on Electron/Chromium apps")
+    parser.add_argument("--sandbox", action="store_true", help="Keep sandbox enabled on Electron/Chromium apps")
+    parser.add_argument("--spoof-os", default="", help="Caller-aware OS version spoof (e.g. 14.5.0)")
+    parser.add_argument("--debug", action="store_true", help="Enable Catarsis debug logging")
+    parser.add_argument("--dry-run", action="store_true", help="Print command and env without executing")
+    parser.add_argument("target", help="Path to .app bundle or Mach-O binary")
+    parser.add_argument("app_args", nargs=argparse.REMAINDER, help="Arguments forwarded to the app")
+
+    args = parser.parse_args()
+    app_args = args.app_args
+    if app_args and app_args[0] == "--":
+        app_args = app_args[1:]
+
+    app_bundle, exe = resolve_target(args.target)
+    has_x64, archs = check_x86_64(exe)
+    if not has_x64:
+        sys.exit(
+            f"catarsis: {os.path.basename(args.target)} only contains {archs} "
+            f"(no x86_64 slice — cannot run natively on Intel Catalina)"
+        )
+
+    is_electron, has_mozglue, auto_flat = detect_bundle_traits(app_bundle, exe)
+    use_flat = auto_flat
+    if args.flat:
+        use_flat = True
+    elif args.no_flat:
+        use_flat = False
+
+    env = os.environ.copy()
+    # Clean inherited DYLD vars first so we don't stack duplicates
+    for k in ("DYLD_INSERT_LIBRARIES", "DYLD_FORCE_FLAT_NAMESPACE", "DYLD_FALLBACK_FRAMEWORK_PATH"):
+        env.pop(k, None)
+
+    env["DYLD_FALLBACK_FRAMEWORK_PATH"] = MISSING_FW_DIR
+    inserts = [INJECT_DYLIB]
+    if use_flat:
+        env["DYLD_FORCE_FLAT_NAMESPACE"] = "1"
+        inserts.append(SYMBOLS_DYLIB)
+    env["DYLD_INSERT_LIBRARIES"] = ":".join(inserts)
+
+    if args.spoof_os:
+        env["CATARSIS_SPOOF_OS"] = args.spoof_os
+    if args.debug:
+        env["CATARSIS_DEBUG"] = "1"
+
+    cmd = [exe]
+    if is_electron:
+        if not args.sandbox and "--no-sandbox" not in app_args:
+            cmd.append("--no-sandbox")
+        if not args.gpu and "--disable-gpu" not in app_args:
+            cmd.append("--disable-gpu")
+    cmd.extend(app_args)
+
+    if args.dry_run or args.debug:
+        print(f"[catarsis] target={exe} archs={archs} electron={is_electron} mozglue={has_mozglue} flat={use_flat}", file=sys.stderr)
+        print(f"[catarsis] DYLD_FALLBACK_FRAMEWORK_PATH={env['DYLD_FALLBACK_FRAMEWORK_PATH']}", file=sys.stderr)
+        print(f"[catarsis] DYLD_INSERT_LIBRARIES={env['DYLD_INSERT_LIBRARIES']}", file=sys.stderr)
+        if use_flat:
+            print(f"[catarsis] DYLD_FORCE_FLAT_NAMESPACE=1", file=sys.stderr)
+        print(f"[catarsis] exec: {' '.join(cmd)}", file=sys.stderr)
+        if args.dry_run:
+            return
+
+    os.execve(exe, cmd, env)
+
+
+if __name__ == "__main__":
+    main()

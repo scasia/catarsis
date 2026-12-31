@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""
+catarsis-auto — Enable, disable, or inspect automatic Catarsis interception
+for Finder, Dock, Spotlight, and Terminal `open`.
+
+Usage:
+  catarsis-auto enable [--gui]   Enable shell `open` hook (and with --gui, Finder/Dock/Spotlight)
+  catarsis-auto disable          Disable all hooks cleanly
+  catarsis-auto status           Show current status
+"""
+import argparse
+import os
+import plistlib
+import subprocess
+import sys
+
+HOME = os.path.expanduser("~")
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+AUTO_DYLIB = os.path.join(ROOT_DIR, "runtime", "libcatarsis_auto.dylib")
+BIN_DIR = os.path.join(ROOT_DIR, "bin")
+AGENT_LABEL = "com.catarsis.auto"
+AGENT_PLIST = os.path.join(HOME, "Library", "LaunchAgents", f"{AGENT_LABEL}.plist")
+ZSHRC = os.path.join(HOME, ".zshrc")
+
+MARKER_START = "# >>> catarsis-auto >>>"
+MARKER_END = "# <<< catarsis-auto <<<"
+
+SHELL_BLOCK = f"""{MARKER_START}
+export PATH="{BIN_DIR}:$PATH"
+# Keep interactive shells clean from GUI launchd DYLD_INSERT_LIBRARIES
+if [ "${{DYLD_INSERT_LIBRARIES:-}}" = "{AUTO_DYLIB}" ]; then
+  unset DYLD_INSERT_LIBRARIES
+fi
+open() {{
+  DYLD_INSERT_LIBRARIES="{AUTO_DYLIB}" /usr/bin/open "$@"
+}}
+{MARKER_END}
+"""
+
+
+def update_zshrc(enable: bool):
+    content = ""
+    if os.path.exists(ZSHRC):
+        with open(ZSHRC, "r") as f:
+            content = f.read()
+
+    # Strip existing block if present
+    if MARKER_START in content and MARKER_END in content:
+        pre = content.split(MARKER_START, 1)[0]
+        post = content.split(MARKER_END, 1)[1]
+        content = pre.rstrip("\n") + "\n" + post.lstrip("\n")
+
+    if enable:
+        if content and not content.endswith("\n"):
+            content += "\n"
+        content += "\n" + SHELL_BLOCK
+
+    with open(ZSHRC, "w") as f:
+        f.write(content)
+
+
+def enable_gui():
+    os.makedirs(os.path.dirname(AGENT_PLIST), exist_ok=True)
+    plist = {
+        "Label": AGENT_LABEL,
+        "ProgramArguments": [
+            "/bin/launchctl",
+            "setenv",
+            "DYLD_INSERT_LIBRARIES",
+            AUTO_DYLIB,
+        ],
+        "RunAtLoad": True,
+    }
+    with open(AGENT_PLIST, "wb") as f:
+        plistlib.dump(plist, f)
+    subprocess.run(["launchctl", "unload", AGENT_PLIST], stderr=subprocess.DEVNULL)
+    subprocess.check_call(["launchctl", "load", AGENT_PLIST])
+    subprocess.check_call(["launchctl", "setenv", "DYLD_INSERT_LIBRARIES", AUTO_DYLIB])
+    # Restart Finder, Dock, and iconservicesagent so they pick up the new launchd env immediately
+    subprocess.run(["killall", "-9", "iconservicesagent"], stderr=subprocess.DEVNULL)
+    subprocess.run(["killall", "Finder", "Dock"], stderr=subprocess.DEVNULL)
+
+
+def disable_gui():
+    if os.path.exists(AGENT_PLIST):
+        subprocess.run(["launchctl", "unload", AGENT_PLIST], stderr=subprocess.DEVNULL)
+        os.unlink(AGENT_PLIST)
+    cur = subprocess.run(
+        ["launchctl", "getenv", "DYLD_INSERT_LIBRARIES"],
+        capture_output=True, text=True
+    ).stdout.strip()
+    if cur == AUTO_DYLIB:
+        subprocess.run(["launchctl", "unsetenv", "DYLD_INSERT_LIBRARIES"], stderr=subprocess.DEVNULL)
+        subprocess.run(["killall", "-9", "iconservicesagent"], stderr=subprocess.DEVNULL)
+        subprocess.run(["killall", "Finder", "Dock"], stderr=subprocess.DEVNULL)
+
+
+def show_status():
+    zshrc_on = False
+    if os.path.exists(ZSHRC):
+        with open(ZSHRC, "r") as f:
+            zshrc_on = MARKER_START in f.read()
+    gui_env = subprocess.run(
+        ["launchctl", "getenv", "DYLD_INSERT_LIBRARIES"],
+        capture_output=True, text=True
+    ).stdout.strip()
+    agent_on = os.path.exists(AGENT_PLIST)
+    print(f"Auto dylib:        {AUTO_DYLIB} ({'OK' if os.path.exists(AUTO_DYLIB) else 'MISSING'})")
+    print(f"Shell `open` hook: {'ENABLED' if zshrc_on else 'DISABLED'} ({ZSHRC})")
+    print(f"GUI LaunchAgent:   {'ENABLED' if agent_on else 'DISABLED'} ({AGENT_PLIST})")
+    print(f"launchd DYLD env:  {gui_env or '(unset)'}")
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="catarsis-auto")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    p_en = sub.add_parser("enable", help="Enable automatic Catarsis launch interception")
+    p_en.add_argument("--no-gui", action="store_true", help="Only enable Terminal `open` hook (skip Finder/Dock/Spotlight)")
+    sub.add_parser("disable", help="Disable all automatic Catarsis hooks")
+    sub.add_parser("status", help="Show current status")
+
+    args = parser.parse_args()
+    if args.cmd == "enable":
+        if not os.path.exists(AUTO_DYLIB):
+            sys.exit(f"catarsis-auto: missing {AUTO_DYLIB}")
+        update_zshrc(True)
+        if not args.no_gui:
+            enable_gui()
+            print("Enabled Catarsis auto-launch for Finder, Dock, Spotlight, and Terminal `open`.")
+        else:
+            print("Enabled Catarsis auto-launch for Terminal `open` (~/.zshrc).")
+        show_status()
+    elif args.cmd == "disable":
+        update_zshrc(False)
+        disable_gui()
+        print("Disabled all Catarsis auto-launch hooks.")
+        show_status()
+    elif args.cmd == "status":
+        show_status()
+
+
+if __name__ == "__main__":
+    main()
