@@ -1,11 +1,13 @@
 # Build artifacts & compiled binaries
 build/
+sysroots/
 runtime/missing_frameworks/
 runtime/*.dylib
 runtime/src/fw_*.m
 runtime/src/fw_*.c
 runtime/src/catarsis_symbols.m
 tools/cf2dyldinfo
+track2/dsc_mapper
 *.o
 *.dylib
 *.app/
