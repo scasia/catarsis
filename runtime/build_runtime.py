@@ -345,6 +345,15 @@ static void init_uttypes(void) {
 @implementation OSLogEntry @end
 '''
     },
+    "DeveloperToolsSupport": {
+        "reexport": None,
+        "frameworks": ["Foundation"],
+        "ext": "m",
+        "code": r'''
+#import <Foundation/Foundation.h>
+void _catarsis_developer_tools_support_stub(void) {}
+'''
+    },
 }
 
 # Build missing frameworks into missing_frameworks/<Name>.framework/Versions/A/<Name>
