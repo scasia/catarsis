@@ -447,15 +447,10 @@ static OSStatus send_gurl_apple_event(pid_t pid, const char *url_str) {
     return err;
 }
 
-static OSStatus open_custom_scheme_url(CFURLRef url) {
+static OSStatus deliver_url_to_app(const char *app_path, CFURLRef url) {
     char scheme[128] = {0};
     char full_url[4096] = {0};
     if (!extract_custom_scheme(url, scheme, sizeof(scheme), full_url, sizeof(full_url))) {
-        return kLSApplicationNotFoundErr;
-    }
-    char app_path[PATH_MAX] = {0};
-    char bundle_id[256] = {0};
-    if (!find_app_for_url_scheme(scheme, app_path, sizeof(app_path), bundle_id, sizeof(bundle_id))) {
         return kLSApplicationNotFoundErr;
     }
 
@@ -482,6 +477,19 @@ static OSStatus open_custom_scheme_url(CFURLRef url) {
                 scheme, app_path, pid, (int)st);
     }
     return st;
+}
+
+static OSStatus open_custom_scheme_url(CFURLRef url) {
+    char scheme[128] = {0};
+    if (!extract_custom_scheme(url, scheme, sizeof(scheme), NULL, 0)) {
+        return kLSApplicationNotFoundErr;
+    }
+    char app_path[PATH_MAX] = {0};
+    char bundle_id[256] = {0};
+    if (!find_app_for_url_scheme(scheme, app_path, sizeof(app_path), bundle_id, sizeof(bundle_id))) {
+        return kLSApplicationNotFoundErr;
+    }
+    return deliver_url_to_app(app_path, url);
 }
 
 // ---------------------------------------------------------------------------
@@ -563,6 +571,22 @@ static OSStatus catarsis_LSOpenFromURLSpec(const LSLaunchURLSpec *inLaunchSpec, 
     if (inLaunchSpec) {
         char app_path[PATH_MAX];
         if (inLaunchSpec->appURL && app_url_needs_catarsis(inLaunchSpec->appURL, app_path, sizeof(app_path))) {
+            // If itemURLs contains a custom URL scheme (e.g. OAuth callback from a browser),
+            // deliver it via GURL Apple Event to the running (or newly launched) app instead
+            // of dropping non-file URLs in launch_via_catarsis.
+            if (inLaunchSpec->itemURLs && CFArrayGetCount(inLaunchSpec->itemURLs) == 1) {
+                CFURLRef item = (CFURLRef)CFArrayGetValueAtIndex(inLaunchSpec->itemURLs, 0);
+                char sch[128] = {0};
+                if (item && extract_custom_scheme(item, sch, sizeof(sch), NULL, 0)) {
+                    if (deliver_url_to_app(app_path, item) == noErr) {
+                        if (outLaunchedURL) {
+                            CFRetain(inLaunchSpec->appURL);
+                            *outLaunchedURL = inLaunchSpec->appURL;
+                        }
+                        return noErr;
+                    }
+                }
+            }
             if (launch_via_catarsis(app_path, inLaunchSpec->itemURLs) == noErr) {
                 if (outLaunchedURL) {
                     CFRetain(inLaunchSpec->appURL);
@@ -718,6 +742,8 @@ static void catarsis_is_gen_set_decos(id self, SEL _cmd, NSArray *decos) {
 
 static id (*orig_ws_url_for_app)(id, SEL, NSURL *) = NULL;
 static BOOL (*orig_ws_open_url)(id, SEL, NSURL *) = NULL;
+static id (*orig_ws_open_urls_app_opts)(id, SEL, NSArray *, NSURL *, NSUInteger, NSDictionary *, NSError **) = NULL;
+static void (*orig_ws_open_url_cfg)(id, SEL, NSURL *, id, void (^)(id, NSError *)) = NULL;
 
 static id catarsis_ws_url_for_app(id self, SEL _cmd, NSURL *url) {
     id res = orig_ws_url_for_app(self, _cmd, url);
@@ -749,6 +775,57 @@ static BOOL catarsis_ws_open_url(id self, SEL _cmd, NSURL *url) {
     return ok;
 }
 
+static id catarsis_ws_open_urls_app_opts(id self, SEL _cmd, NSArray *urls, NSURL *appURL,
+                                        NSUInteger options, NSDictionary *config, NSError **error) {
+    char app_path[PATH_MAX];
+    if (appURL && app_url_needs_catarsis((__bridge CFURLRef)appURL, app_path, sizeof(app_path))) {
+        if (urls && urls.count == 1 && [urls[0] isKindOfClass:[NSURL class]]) {
+            char sch[128] = {0};
+            if (extract_custom_scheme((__bridge CFURLRef)urls[0], sch, sizeof(sch), NULL, 0)) {
+                if (deliver_url_to_app(app_path, (__bridge CFURLRef)urls[0]) == noErr) {
+                    pid_t pid = find_running_pid_for_app(app_path);
+                    Class runningAppCls = objc_getClass("NSRunningApplication");
+                    if (runningAppCls && pid > 0) {
+                        return ((id (*)(id, SEL, pid_t))objc_msgSend)(
+                            (id)runningAppCls, sel_registerName("runningApplicationWithProcessIdentifier:"), pid);
+                    }
+                    return (id)kCFBooleanTrue;
+                }
+            }
+        }
+    }
+    return orig_ws_open_urls_app_opts(self, _cmd, urls, appURL, options, config, error);
+}
+
+static void catarsis_ws_open_url_cfg(id self, SEL _cmd, NSURL *url, id config, void (^completionHandler)(id, NSError *)) {
+    if (url) {
+        char sch[128] = {0};
+        char app_path[PATH_MAX] = {0};
+        if (extract_custom_scheme((__bridge CFURLRef)url, sch, sizeof(sch), NULL, 0) &&
+            find_app_for_url_scheme(sch, app_path, sizeof(app_path), NULL, 0)) {
+            CFURLRef appCFURL = CFURLCreateFromFileSystemRepresentation(
+                kCFAllocatorDefault, (const UInt8 *)app_path, (CFIndex)strlen(app_path), true);
+            char tmp_path[PATH_MAX];
+            bool needs = appCFURL && app_url_needs_catarsis(appCFURL, tmp_path, sizeof(tmp_path));
+            if (appCFURL) CFRelease(appCFURL);
+            if (needs && deliver_url_to_app(app_path, (__bridge CFURLRef)url) == noErr) {
+                if (completionHandler) {
+                    pid_t pid = find_running_pid_for_app(app_path);
+                    id app = nil;
+                    Class runningAppCls = objc_getClass("NSRunningApplication");
+                    if (runningAppCls && pid > 0) {
+                        app = ((id (*)(id, SEL, pid_t))objc_msgSend)(
+                            (id)runningAppCls, sel_registerName("runningApplicationWithProcessIdentifier:"), pid);
+                    }
+                    completionHandler(app, nil);
+                }
+                return;
+            }
+        }
+    }
+    orig_ws_open_url_cfg(self, _cmd, url, config, completionHandler);
+}
+
 __attribute__((constructor))
 static void catarsis_auto_init(void) {
     Class wsCls = objc_getClass("NSWorkspace");
@@ -757,6 +834,10 @@ static void catarsis_auto_init(void) {
         if (m1) orig_ws_url_for_app = (void *)method_setImplementation(m1, (IMP)catarsis_ws_url_for_app);
         Method m2 = class_getInstanceMethod(wsCls, sel_registerName("openURL:"));
         if (m2) orig_ws_open_url = (void *)method_setImplementation(m2, (IMP)catarsis_ws_open_url);
+        Method m3 = class_getInstanceMethod(wsCls, sel_registerName("openURLs:withApplicationAtURL:options:configuration:error:"));
+        if (m3) orig_ws_open_urls_app_opts = (void *)method_setImplementation(m3, (IMP)catarsis_ws_open_urls_app_opts);
+        Method m4 = class_getInstanceMethod(wsCls, sel_registerName("openURL:configuration:completionHandler:"));
+        if (m4) orig_ws_open_url_cfg = (void *)method_setImplementation(m4, (IMP)catarsis_ws_open_url_cfg);
     }
 
     Class lsBinding = objc_getClass("_LSConcreteBinding");
