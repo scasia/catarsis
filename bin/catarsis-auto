@@ -61,14 +61,16 @@ def update_zshrc(enable: bool):
 
 def enable_gui():
     os.makedirs(os.path.dirname(AGENT_PLIST), exist_ok=True)
+    # Set launchd env AND restart Finder/Dock/iconservicesagent at login so they
+    # always inherit DYLD_INSERT_LIBRARIES even if they launched before the agent.
+    boot_cmd = (
+        f'/bin/launchctl setenv DYLD_INSERT_LIBRARIES "{AUTO_DYLIB}" && '
+        f'/usr/bin/killall -9 iconservicesagent 2>/dev/null; '
+        f'/usr/bin/killall Finder Dock 2>/dev/null; true'
+    )
     plist = {
         "Label": AGENT_LABEL,
-        "ProgramArguments": [
-            "/bin/launchctl",
-            "setenv",
-            "DYLD_INSERT_LIBRARIES",
-            AUTO_DYLIB,
-        ],
+        "ProgramArguments": ["/bin/sh", "-c", boot_cmd],
         "RunAtLoad": True,
     }
     with open(AGENT_PLIST, "wb") as f:
@@ -109,6 +111,13 @@ def show_status():
     print(f"Shell `open` hook: {'ENABLED' if zshrc_on else 'DISABLED'} ({ZSHRC})")
     print(f"GUI LaunchAgent:   {'ENABLED' if agent_on else 'DISABLED'} ({AGENT_PLIST})")
     print(f"launchd DYLD env:  {gui_env or '(unset)'}")
+    # Check if live Finder process has libcatarsis_auto.dylib loaded
+    finder_pid = subprocess.run(["pgrep", "-x", "Finder"], capture_output=True, text=True).stdout.strip().splitlines()
+    finder_loaded = False
+    if finder_pid:
+        vm = subprocess.run(["vmmap", finder_pid[0]], capture_output=True, text=True).stdout
+        finder_loaded = "libcatarsis_auto.dylib" in vm
+    print(f"Finder hooked:     {'YES' if finder_loaded else 'NO (run catarsis-auto enable)'}")
 
 
 def main():

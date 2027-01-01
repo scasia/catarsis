@@ -24,8 +24,6 @@ import sys
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 RUNTIME_DIR = os.path.join(ROOT_DIR, "runtime")
 MISSING_FW_DIR = os.path.join(RUNTIME_DIR, "missing_frameworks")
-SYSROOT_LIB_DIR = os.path.join(ROOT_DIR, "sysroots", "macos14", "lib")
-SYSROOT_FW_DIR = os.path.join(ROOT_DIR, "sysroots", "macos14", "frameworks")
 SYMBOLS_DYLIB = os.path.join(RUNTIME_DIR, "libcatarsis_symbols.dylib")
 INJECT_DYLIB = os.path.join(RUNTIME_DIR, "libcatarsis_inject.dylib")
 
@@ -168,12 +166,7 @@ def main():
     for k in ("DYLD_INSERT_LIBRARIES", "DYLD_FORCE_FLAT_NAMESPACE", "DYLD_FALLBACK_FRAMEWORK_PATH", "DYLD_FALLBACK_LIBRARY_PATH"):
         env.pop(k, None)
 
-    fw_paths = [MISSING_FW_DIR]
-    if os.path.isdir(SYSROOT_FW_DIR):
-        fw_paths.insert(0, SYSROOT_FW_DIR)
-    env["DYLD_FALLBACK_FRAMEWORK_PATH"] = ":".join(fw_paths)
-    if os.path.isdir(SYSROOT_LIB_DIR):
-        env["DYLD_FALLBACK_LIBRARY_PATH"] = f"{SYSROOT_LIB_DIR}:/usr/lib:/usr/lib/swift"
+    env["DYLD_FALLBACK_FRAMEWORK_PATH"] = MISSING_FW_DIR
     inserts = [INJECT_DYLIB]
     if use_flat:
         env["DYLD_FORCE_FLAT_NAMESPACE"] = "1"

@@ -8,12 +8,14 @@
 #include <arpa/inet.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <execinfo.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <mach/mach.h>
 #include <mach-o/fat.h>
 #include <mach-o/getsect.h>
 #include <mach-o/loader.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -175,6 +177,7 @@ static const uint8_t *g_dsc_base = NULL;
 static uint64_t g_dsc_size = 0;
 static const void *g_objc_headeropt_ro = NULL;
 static const void *g_objc_headeropt_rw = NULL;
+static const uint8_t *g_objc_selopt = NULL;
 static const dsc_image_info_t *g_dsc_imgs = NULL;
 static uint32_t g_dsc_img_count = 0;
 static bool g_verbose = false;
@@ -355,11 +358,13 @@ static int map_dsc(const char *main_path) {
         uint32_t ver = *(const uint32_t *)opt;
         uint64_t ro_off = *(const uint64_t *)(opt + 8);
         uint64_t rw_off = *(const uint64_t *)(opt + 16);
+        uint64_t sel_off = *(const uint64_t *)(opt + 24);
         if (ro_off) g_objc_headeropt_ro = g_dsc_base + ro_off;
         if (rw_off) g_objc_headeropt_rw = g_dsc_base + rw_off;
+        if (sel_off) g_objc_selopt = g_dsc_base + sel_off;
         if (g_verbose) {
-            fprintf(stderr, "[loader] objc_opt v%u: headeropt_ro=%p headeropt_rw=%p\n",
-                    ver, g_objc_headeropt_ro, g_objc_headeropt_rw);
+            fprintf(stderr, "[loader] objc_opt v%u: headeropt_ro=%p headeropt_rw=%p selopt=%p\n",
+                    ver, g_objc_headeropt_ro, g_objc_headeropt_rw, (const void *)g_objc_selopt);
         }
     }
     return 0;
@@ -561,6 +566,7 @@ static void patch_x64_jump(void *target, void *dest) {
     uintptr_t page = (uintptr_t)target & ~(uintptr_t)0xFFF;
     size_t len = (((uintptr_t)target + 16) - page + 0xFFF) & ~(size_t)0xFFF;
     if (mprotect((void *)page, len, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+        fprintf(stderr, "[loader] WARNING: mprotect(%p) failed: %s\n", (void *)page, strerror(errno));
         return;
     }
     // Use a 5-byte near jmp (e9 rel32) via a trampoline island at 0x7ff7ffff0000
@@ -595,6 +601,23 @@ static void patch_x64_jump(void *target, void *dest) {
     p[10] = 0xFF; p[11] = 0xE0;
 }
 
+typedef struct { long once; void *ptr; } catarsis_alloc_once_t;
+static void *catarsis_os_alloc_once(catarsis_alloc_once_t *slot, size_t sz, void (*init)(void *)) {
+    if (!slot) return NULL;
+    if (slot->once != -1L) {
+        void *p = calloc(1, sz);
+        slot->ptr = p;
+        if (init && p) init(p);
+        slot->once = -1L;
+    }
+    return slot->ptr;
+}
+
+static void *catarsis_zone_malloc(void *z, size_t s) { (void)z; return malloc(s); }
+static void *catarsis_zone_calloc(void *z, size_t n, size_t s) { (void)z; return calloc(n, s); }
+static void *catarsis_zone_realloc(void *z, void *p, size_t s) { (void)z; return realloc(p, s); }
+static void catarsis_zone_free(void *z, void *p) { (void)z; free(p); }
+static void *catarsis_zone_memalign(void *z, size_t a, size_t s) { (void)z; void *p = NULL; return (posix_memalign(&p, a < sizeof(void*) ? sizeof(void*) : a, s) == 0) ? p : NULL; }
 static void *catarsis_malloc_type_malloc(size_t size, uint64_t type_id) { (void)type_id; return malloc(size); }
 static void *catarsis_malloc_type_calloc(size_t count, size_t size, uint64_t type_id) { (void)type_id; return calloc(count, size); }
 static void *catarsis_malloc_type_realloc(void *ptr, size_t size, uint64_t type_id) { (void)type_id; return realloc(ptr, size); }
@@ -613,12 +636,101 @@ static void *catarsis_malloc_zone_malloc_with_options_np(void *zone, size_t alig
     }
     return malloc(size);
 }
+static void catarsis_set_errno(int e) { errno = e; }
+static int *catarsis_get_errno_ptr(void) { return &errno; }
+static const char *catarsis_getprogname(void) {
+    if (!g_target_path) return "catarsis";
+    const char *s = strrchr(g_target_path, '/');
+    return s ? s + 1 : g_target_path;
+}
+static const struct segment_command_64 *catarsis_getsegbyname(const char *segname) {
+    if (!g_target_mh || !segname) return NULL;
+    const struct mach_header_64 *mh = (const struct mach_header_64 *)g_target_mh;
+    const uint8_t *p = (const uint8_t *)(mh + 1);
+    for (uint32_t i = 0; i < mh->ncmds; i++) {
+        const struct load_command *lc = (const struct load_command *)p;
+        if (lc->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64 *sc = (const struct segment_command_64 *)lc;
+            if (strncmp(sc->segname, segname, 16) == 0) return sc;
+        }
+        p += lc->cmdsize;
+    }
+    return NULL;
+}
+static const struct section_64 *catarsis_getsectbyname(const char *segname, const char *sectname) {
+    if (!g_target_mh || !segname || !sectname) return NULL;
+    return getsectbynamefromheader_64((const struct mach_header_64 *)g_target_mh, segname, sectname);
+}
+static const uint8_t *catarsis_getsectdata(const char *seg, const char *sect, unsigned long *size) {
+    if (!g_target_mh || !seg || !sect) { if (size) *size = 0; return NULL; }
+    return getsectiondata((const struct mach_header_64 *)g_target_mh, seg, sect, size);
+}
 static int catarsis_ret_zero(void) { return 0; }
+static int catarsis_ret_epipe(void) { return EPIPE; }
 static bool catarsis_ret_true(void) { return true; }
 static bool catarsis_ret_false(void) { return false; }
 static void *catarsis_ret_null(void) { return NULL; }
 static uint32_t catarsis_ret_macos_platform(void) { return 1; } // PLATFORM_MACOS
 static uint32_t catarsis_ret_sdk_ver(void) { return 0x000E0600; } // macOS 14.6.0
+static void *catarsis_foreign_dlsym(void *handle, const char *symbol) {
+    if (!symbol) return NULL;
+    if (strcmp(symbol, "malloc_zone_malloc") == 0) return (void *)catarsis_zone_malloc;
+    if (strcmp(symbol, "malloc_zone_calloc") == 0) return (void *)catarsis_zone_calloc;
+    if (strcmp(symbol, "malloc_zone_realloc") == 0) return (void *)catarsis_zone_realloc;
+    if (strcmp(symbol, "malloc_zone_free") == 0) return (void *)catarsis_zone_free;
+    if (strcmp(symbol, "malloc_zone_memalign") == 0) return (void *)catarsis_zone_memalign;
+    // Check host RTLD_DEFAULT first for RTLD_DEFAULT/RTLD_NEXT/RTLD_SELF
+    void *h = dlsym(RTLD_DEFAULT, symbol);
+    if (h) return h;
+    (void)handle;
+    return NULL;
+}
+
+static void *catarsis_foreign_dlopen(const char *path, int mode) {
+    if (!path) return RTLD_DEFAULT;
+    // If the requested library is in our mapped macOS 14 DSC, return its mach_header as a non-NULL handle
+    const struct mach_header_64 *mh = dsc_find_image(path);
+    if (mh) return (void *)mh;
+    return dlopen(path, mode);
+}
+
+static int catarsis_NSGetExecutablePath(char *buf, uint32_t *bufsize) {
+    if (!bufsize || !g_target_path) return -1;
+    uint32_t need = (uint32_t)strlen(g_target_path) + 1;
+    if (!buf || *bufsize < need) {
+        *bufsize = need;
+        return -1;
+    }
+    memcpy(buf, g_target_path, need);
+    return 0;
+}
+
+typedef struct {
+    const struct mach_header *mh;
+    const void *dwarf_section;
+    uintptr_t dwarf_section_length;
+    const void *compact_unwind_section;
+    uintptr_t compact_unwind_section_length;
+} catarsis_unwind_sections_t;
+
+static const void *catarsis_dyld_image_header_containing_address(const void *addr);
+static bool catarsis_dyld_find_unwind_sections(const void *addr, catarsis_unwind_sections_t *info) {
+    if (!info) return false;
+    const struct mach_header_64 *mh = (const struct mach_header_64 *)catarsis_dyld_image_header_containing_address(addr);
+    if (!mh) return false;
+    info->mh = (const struct mach_header *)mh;
+    unsigned long sz = 0;
+    info->dwarf_section = getsectiondata(mh, "__TEXT", "__eh_frame", &sz);
+    info->dwarf_section_length = sz;
+    sz = 0;
+    info->compact_unwind_section = getsectiondata(mh, "__TEXT", "__unwind_info", &sz);
+    info->compact_unwind_section_length = sz;
+    return true;
+}
+
+static uint32_t catarsis_dyld_image_count(void) { return 1; }
+static const void *catarsis_dyld_get_image_header(uint32_t idx) { return (idx == 0) ? g_target_mh : NULL; }
+static const char *catarsis_dyld_get_image_name(uint32_t idx) { return (idx == 0) ? g_target_path : NULL; }
 static const void *catarsis_dyld_get_prog_image_header(void) { return g_target_mh; }
 static const char *catarsis_dyld_image_path_containing_address(const void *addr) {
     uintptr_t a = (uintptr_t)addr;
@@ -680,6 +792,12 @@ static dyld_section_result_t catarsis_dyld_lookup_section_info(const struct mach
         "__objc_fork_ok",     // 19
         "__objc_rawisa",      // 20
     };
+    static uint32_t seen_kinds = 0;
+    if (g_verbose && kind < 32 && !(seen_kinds & (1u << kind))) {
+        seen_kinds |= (1u << kind);
+        fprintf(stderr, "[loader] lookup_section_info kind=%u -> %s\n", kind,
+                kind < sizeof(sect_names)/sizeof(sect_names[0]) ? sect_names[kind] : "OUT_OF_RANGE");
+    }
     if (kind >= sizeof(sect_names) / sizeof(sect_names[0])) return r;
     const char *sec = sect_names[kind];
     unsigned long sz = 0;
@@ -694,6 +812,64 @@ static dyld_section_result_t catarsis_dyld_lookup_section_info(const struct mach
     }
     return r;
 }
+static uint64_t objc_lookup8(const uint8_t *k, size_t length, uint64_t level) {
+    uint64_t a = level, b = level, c = 0x9e3779b97f4a7c13ULL;
+    size_t len = length;
+    #define MIX64(a, b, c) do { \
+        a -= b; a -= c; a ^= (c >> 43); \
+        b -= c; b -= a; b ^= (a << 9);  \
+        c -= a; c -= b; c ^= (b >> 8);  \
+        a -= b; a -= c; a ^= (c >> 38); \
+        b -= c; b -= a; b ^= (a << 23); \
+        c -= a; c -= b; c ^= (b >> 5);  \
+        a -= b; a -= c; a ^= (c >> 35); \
+        b -= c; b -= a; b ^= (a << 49); \
+        c -= a; c -= b; c ^= (b >> 11); \
+        a -= b; a -= c; a ^= (c >> 12); \
+        b -= c; b -= a; b ^= (a << 18); \
+        c -= a; c -= b; c ^= (b >> 22); \
+    } while (0)
+    while (len >= 24) {
+        uint64_t w0, w1, w2;
+        memcpy(&w0, k, 8); memcpy(&w1, k + 8, 8); memcpy(&w2, k + 16, 8);
+        a += w0; b += w1; c += w2;
+        MIX64(a, b, c);
+        k += 24; len -= 24;
+    }
+    c += length;
+    if (len > 0) {
+        uint8_t pad[24] = {0};
+        memcpy(pad, k, len);
+        uint64_t w0, w1, w2;
+        memcpy(&w0, pad, 8); memcpy(&w1, pad + 8, 8); memcpy(&w2, pad + 16, 8);
+        a += w0; b += w1; c += (w2 << 8);
+    }
+    MIX64(a, b, c);
+    #undef MIX64
+    return c;
+}
+
+static const char *catarsis_dyld_get_objc_selector(const char *selName) {
+    if (!selName || !g_objc_selopt) return NULL;
+    uint32_t cap = *(const uint32_t *)(g_objc_selopt + 4);
+    uint32_t shift = *(const uint32_t *)(g_objc_selopt + 12);
+    uint32_t mask = *(const uint32_t *)(g_objc_selopt + 16);
+    uint64_t salt = *(const uint64_t *)(g_objc_selopt + 24);
+    const uint32_t *scramble = (const uint32_t *)(g_objc_selopt + 32);
+    const uint8_t *tab = g_objc_selopt + 32 + 1024;
+    const int32_t *offsets = (const int32_t *)(tab + (mask + 1) + cap);
+
+    size_t len = strlen(selName);
+    uint64_t h = objc_lookup8((const uint8_t *)selName, len, salt);
+    uint32_t idx = (uint32_t)((h >> shift) ^ scramble[tab[h & mask]]);
+    if (idx >= cap) return NULL;
+    int32_t off = offsets[idx];
+    if (off == 0) return NULL;
+    const char *candidate = (const char *)(g_objc_selopt + (int64_t)off);
+    if (strcmp(candidate, selName) == 0) return candidate;
+    return NULL;
+}
+
 static const void *catarsis_dyld_objc_header_opt_ro(void) { return g_objc_headeropt_ro; }
 static const void *catarsis_dyld_objc_header_opt_rw(void) { return g_objc_headeropt_rw; }
 static const void *catarsis_dyld_get_shared_cache_range(size_t *length) {
@@ -718,26 +894,37 @@ typedef struct {
 typedef struct {
     uintptr_t version;
     void (*mapped)(uint32_t count, const dyld_objc_mapped_info_t info[]);
-    void (*init)(const char *path, const struct mach_header *mh);
+    void (*init)(const dyld_objc_mapped_info_t *info);
     void (*unmapped)(const char *path, const struct mach_header *mh);
-} dyld_objc_callbacks_v2_t;
+} dyld_objc_callbacks_v3_t;
 
-static void catarsis_dyld_objc_register_callbacks(const dyld_objc_callbacks_v2_t *cb) {
+static void (*g_objc_load_images)(const dyld_objc_mapped_info_t *info) = NULL;
+static dyld_objc_mapped_info_t g_mapped_infos[32];
+static uint32_t g_mapped_count = 0;
+
+static void catarsis_dyld_objc_register_callbacks(const dyld_objc_callbacks_v3_t *cb) {
     if (!cb || !cb->mapped) return;
+    g_objc_load_images = cb->init;
     if (g_verbose) {
-        fprintf(stderr, "[loader] _dyld_objc_register_callbacks(version=%lu, mapped=%p)\n",
-                (unsigned long)cb->version, (void *)cb->mapped);
+        fprintf(stderr, "[loader] _dyld_objc_register_callbacks(version=%lu, mapped=%p, init=%p)\n",
+                (unsigned long)cb->version, (void *)cb->mapped, (void *)cb->init);
     }
     // Notify macOS 14 libobjc of core DSC images + target executable
     const char *core_imgs[] = {
         "/usr/lib/libobjc.A.dylib",
+        "/usr/lib/system/libsystem_blocks.dylib",
+        "/usr/lib/system/libdispatch.dylib",
+        "/usr/lib/system/libxpc.dylib",
+        "/usr/lib/system/libsystem_trace.dylib",
         "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation",
         "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation",
+        "/System/Library/Frameworks/Security.framework/Versions/A/Security",
         "/usr/lib/swift/libswiftCore.dylib",
         "/usr/lib/swift/libswiftObjectiveC.dylib",
         "/usr/lib/swift/libswiftCoreFoundation.dylib",
         "/usr/lib/swift/libswiftDarwin.dylib",
         "/usr/lib/swift/libswiftDispatch.dylib",
+        "/usr/lib/swift/libswiftXPC.dylib",
         "/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/JavaScriptCore",
         NULL
     };
@@ -760,7 +947,36 @@ static void catarsis_dyld_objc_register_callbacks(const dyld_objc_callbacks_v2_t
         infos[cnt].dyldFlags = 0;
         cnt++;
     }
+    g_mapped_count = cnt;
+    memcpy(g_mapped_infos, infos, cnt * sizeof(dyld_objc_mapped_info_t));
     cb->mapped(cnt, infos);
+}
+
+static void run_image_initializers(const struct mach_header_64 *mh, const char *name) {
+    if (!mh) return;
+    unsigned long sz = 0;
+    uint64_t *inits = (uint64_t *)getsectiondata(mh, "__DATA_CONST", "__mod_init_func", &sz);
+    if (!inits) inits = (uint64_t *)getsectiondata(mh, "__DATA", "__mod_init_func", &sz);
+    if (inits && sz) {
+        size_t n = sz / sizeof(uint64_t);
+        if (g_verbose) fprintf(stderr, "[loader] running %zu __mod_init_func initializers for %s\n", n, name);
+        for (size_t i = 0; i < n; i++) {
+            typedef void (*init_fn_t)(void);
+            init_fn_t fn = (init_fn_t)(uintptr_t)inits[i];
+            if (fn) fn();
+        }
+        return;
+    }
+    uint32_t *offs = (uint32_t *)getsectiondata(mh, "__TEXT", "__init_offsets", &sz);
+    if (offs && sz) {
+        size_t n = sz / sizeof(uint32_t);
+        if (g_verbose) fprintf(stderr, "[loader] running %zu __init_offsets initializers for %s\n", n, name);
+        for (size_t i = 0; i < n; i++) {
+            typedef void (*init_fn_t)(void);
+            init_fn_t fn = (init_fn_t)((uintptr_t)mh + offs[i]);
+            fn();
+        }
+    }
 }
 
 static void bridge_foreign_crt_to_host(int app_argc, char **app_argv, char **envp) {
@@ -779,6 +995,7 @@ static void bridge_foreign_crt_to_host(int app_argc, char **app_argv, char **env
             "_vsnprintf", "_vasprintf", "_asprintf", "_puts", "_fputs", "_putchar",
             "_fwrite", "_fread", "_fflush", "_fopen", "_fclose", "_getenv", "_exit",
             "__exit", "_abort", "_strerror", "_syslog", "_vsyslog",
+            "_getprogname", "_setprogname", "_atexit",
             NULL
         };
         for (int i = 0; csyms[i]; i++) {
@@ -786,6 +1003,10 @@ static void bridge_foreign_crt_to_host(int app_argc, char **app_argv, char **env
             void *h_sym = dlsym(RTLD_DEFAULT, csyms[i] + 1);
             if (f_sym && h_sym) patch_x64_jump(f_sym, h_sym);
         }
+        void *f_gp = dsc_find_export(libc_mh, "_getprogname", 0);
+        if (g_verbose) fprintf(stderr, "[loader] f_gp=%p\n", f_gp);
+        if (!f_gp) f_gp = (void *)0x7ff8002f0f9cULL;
+        patch_x64_jump(f_gp, (void *)catarsis_getprogname);
         // Also redirect foreign __stderrp / __stdoutp / __stdinp pointers to host FILE*
         const char *fptrs[] = { "___stderrp", "___stdoutp", "___stdinp", NULL };
         for (int i = 0; fptrs[i]; i++) {
@@ -808,6 +1029,7 @@ static void bridge_foreign_crt_to_host(int app_argc, char **app_argv, char **env
             void *h_sym = dlsym(RTLD_DEFAULT, plsyms[i] + 1);
             if (f_sym && h_sym) patch_x64_jump(f_sym, h_sym);
         }
+        patch_x64_jump(dsc_find_export(plat_mh, "__os_alloc_once", 0), (void *)catarsis_os_alloc_once);
     }
 
     // Bridge macOS 14 libsystem_malloc -> Catalina's already-initialized native allocator
@@ -816,8 +1038,8 @@ static void bridge_foreign_crt_to_host(int app_argc, char **app_argv, char **env
         const char *msyms[] = {
             "_malloc", "_free", "_calloc", "_realloc", "_valloc",
             "_posix_memalign", "_malloc_size", "_malloc_good_size",
-            "_malloc_default_zone", "_malloc_zone_malloc", "_malloc_zone_calloc",
-            "_malloc_zone_realloc", "_malloc_zone_free", "_malloc_zone_memalign",
+            "_malloc_default_zone", "_malloc_create_zone", "_malloc_destroy_zone",
+            "_malloc_zone_from_ptr", "_malloc_set_zone_name", "_malloc_default_purgeable_zone",
             NULL
         };
         for (int i = 0; msyms[i]; i++) {
@@ -825,6 +1047,12 @@ static void bridge_foreign_crt_to_host(int app_argc, char **app_argv, char **env
             void *h_sym = dlsym(RTLD_DEFAULT, msyms[i] + 1);
             if (f_sym && h_sym) patch_x64_jump(f_sym, h_sym);
         }
+        patch_x64_jump(dsc_find_export(malloc_mh, "_malloc_zone_register", 0), (void *)catarsis_ret_zero);
+        patch_x64_jump(dsc_find_export(malloc_mh, "_malloc_zone_malloc", 0), (void *)catarsis_zone_malloc);
+        patch_x64_jump(dsc_find_export(malloc_mh, "_malloc_zone_calloc", 0), (void *)catarsis_zone_calloc);
+        patch_x64_jump(dsc_find_export(malloc_mh, "_malloc_zone_realloc", 0), (void *)catarsis_zone_realloc);
+        patch_x64_jump(dsc_find_export(malloc_mh, "_malloc_zone_free", 0), (void *)catarsis_zone_free);
+        patch_x64_jump(dsc_find_export(malloc_mh, "_malloc_zone_memalign", 0), (void *)catarsis_zone_memalign);
         // macOS 14 typed-malloc / options APIs (absent on Catalina)
         patch_x64_jump(dsc_find_export(malloc_mh, "_malloc_type_malloc", 0), (void *)catarsis_malloc_type_malloc);
         patch_x64_jump(dsc_find_export(malloc_mh, "_malloc_type_calloc", 0), (void *)catarsis_malloc_type_calloc);
@@ -857,13 +1085,84 @@ static void bridge_foreign_crt_to_host(int app_argc, char **app_argv, char **env
     if (kern_mh) {
         mach_port_t *f_task_self = (mach_port_t *)dsc_find_export(kern_mh, "_mach_task_self_", 0);
         if (f_task_self) *f_task_self = mach_task_self();
+        mach_port_t *f_boot_port = (mach_port_t *)dsc_find_export(kern_mh, "_bootstrap_port", 0);
+        if (f_boot_port) *f_boot_port = bootstrap_port;
+        // Bridge macOS 14 libmacho _getsegbyname / _getsectbyname -> target executable header
+        const struct mach_header_64 *macho_mh = dsc_find_image("/usr/lib/system/libmacho.dylib");
+        if (macho_mh) {
+            patch_x64_jump(dsc_find_export(macho_mh, "_getsegbyname", 0), (void *)catarsis_getsegbyname);
+            patch_x64_jump(dsc_find_export(macho_mh, "_getsectbyname", 0), (void *)catarsis_getsectbyname);
+            patch_x64_jump(dsc_find_export(macho_mh, "_getsectdata", 0), (void *)catarsis_getsectdata);
+            patch_x64_jump(dsc_find_export(macho_mh, "_getsectbynamefromheader_64", 0),
+                           dlsym(RTLD_DEFAULT, "getsectbynamefromheader_64"));
+            patch_x64_jump(dsc_find_export(macho_mh, "_getsectiondata", 0),
+                           dlsym(RTLD_DEFAULT, "getsectiondata"));
+        }
+
+        // Bridge macOS 14 libsystem_notify -> host Catalina libsystem_notify
+        const struct mach_header_64 *notify_mh = dsc_find_image("/usr/lib/system/libsystem_notify.dylib");
+        if (notify_mh) {
+            const char *nsyms[] = {
+                "_notify_register_check", "_notify_register_dispatch",
+                "_notify_register_mach_port", "_notify_register_signal",
+                "_notify_register_file_descriptor", "_notify_register_plain",
+                "_notify_check", "_notify_get_state", "_notify_set_state",
+                "_notify_cancel", "_notify_post", "_notify_is_valid_token",
+                NULL
+            };
+            for (int i = 0; nsyms[i]; i++) {
+                void *f_sym = dsc_find_export(notify_mh, nsyms[i], 0);
+                void *h_sym = dlsym(RTLD_DEFAULT, nsyms[i] + 1);
+                if (f_sym && h_sym) patch_x64_jump(f_sym, h_sym);
+            }
+        }
+
+        // Bridge macOS 14 libxpc bootstrap_look_up* -> host Catalina launchd!
+        const struct mach_header_64 *xpc_mh = dsc_find_image("/usr/lib/system/libxpc.dylib");
+        if (xpc_mh) {
+            const char *xsyms[] = {
+                "_bootstrap_look_up", "_bootstrap_look_up2", "_bootstrap_look_up3",
+                "_bootstrap_check_in", "_bootstrap_check_in2",
+                NULL
+            };
+            for (int i = 0; xsyms[i]; i++) {
+                void *f_sym = dsc_find_export(xpc_mh, xsyms[i], 0);
+                void *h_sym = dlsym(RTLD_DEFAULT, xsyms[i] + 1);
+                if (g_verbose) fprintf(stderr, "[loader] xpc %s: f=%p h=%p\n", xsyms[i], f_sym, h_sym);
+                if (f_sym && h_sym) patch_x64_jump(f_sym, h_sym);
+            }
+            patch_x64_jump(dsc_find_export(xpc_mh, "_xpc_pipe_routine", 0), (void *)catarsis_ret_epipe);
+            patch_x64_jump(dsc_find_export(xpc_mh, "_xpc_pipe_routine_with_flags", 0), (void *)catarsis_ret_epipe);
+            patch_x64_jump(dsc_find_export(xpc_mh, "_xpc_pipe_simpleroutine", 0), (void *)catarsis_ret_epipe);
+        }
         patch_x64_jump(dsc_find_export(kern_mh, "_task_restartable_ranges_register", 0),
                        (void *)catarsis_ret_zero);
+        patch_x64_jump(dsc_find_export(kern_mh, "_cerror", 0),
+                       dlsym(RTLD_DEFAULT, "cerror"));
+        patch_x64_jump(dsc_find_export(kern_mh, "_cerror_nocancel", 0),
+                       dlsym(RTLD_DEFAULT, "cerror_nocancel"));
+        patch_x64_jump(dsc_find_export(kern_mh, "___error", 0),
+                       (void *)catarsis_get_errno_ptr);
+        patch_x64_jump(dsc_find_export(kern_mh, "_cthread_set_errno_self", 0),
+                       (void *)catarsis_set_errno);
+        // Also patch cerror_nocancel / cerror directly via host if present
+        void *h_cerror = dlsym(RTLD_DEFAULT, "cerror");
+        if (h_cerror) {
+            patch_x64_jump((void *)0x7ff8003fd4f1ULL, h_cerror);
+        }
     }
 
-    // Bridge macOS 14 libdyld shared-cache & objc-callback hooks
+    // Bridge macOS 14 libdyld shared-cache & objc-callback hooks + CRT globals
     const struct mach_header_64 *libdyld_mh = dsc_find_image("/usr/lib/system/libdyld.dylib");
     if (libdyld_mh) {
+        int *p_argc = (int *)dsc_find_export(libdyld_mh, "_NXArgc", 0);
+        char ***p_argv = (char ***)dsc_find_export(libdyld_mh, "_NXArgv", 0);
+        char ***p_env = (char ***)dsc_find_export(libdyld_mh, "_environ", 0);
+        const char **p_prog = (const char **)dsc_find_export(libdyld_mh, "___progname", 0);
+        if (p_argc) *p_argc = app_argc;
+        if (p_argv) *p_argv = app_argv;
+        if (p_env) *p_env = envp;
+        if (p_prog) *p_prog = catarsis_getprogname();
         patch_x64_jump(dsc_find_export(libdyld_mh, "__dyld_get_shared_cache_range", 0),
                        (void *)catarsis_dyld_get_shared_cache_range);
         patch_x64_jump(dsc_find_export(libdyld_mh, "__dyld_is_memory_immutable", 0),
@@ -889,7 +1188,7 @@ static void bridge_foreign_crt_to_host(int app_argc, char **app_argv, char **env
         patch_x64_jump(dsc_find_export(libdyld_mh, "__dyld_for_each_objc_protocol", 0),
                        (void *)catarsis_ret_false);
         patch_x64_jump(dsc_find_export(libdyld_mh, "__dyld_get_objc_selector", 0),
-                       (void *)catarsis_ret_null);
+                       (void *)catarsis_dyld_get_objc_selector);
         patch_x64_jump(dsc_find_export(libdyld_mh, "__dyld_shared_cache_optimized", 0),
                        (void *)catarsis_ret_false);
         patch_x64_jump(dsc_find_export(libdyld_mh, "__dyld_get_shared_cache_uuid", 0),
@@ -920,6 +1219,38 @@ static void bridge_foreign_crt_to_host(int app_argc, char **app_argv, char **env
                        (void *)catarsis_ret_zero);
         patch_x64_jump(dsc_find_export(libdyld_mh, "__dyld_objc_uses_large_shared_cache", 0),
                        (void *)catarsis_ret_true);
+        patch_x64_jump(dsc_find_export(libdyld_mh, "_dlsym", 0),
+                       (void *)catarsis_foreign_dlsym);
+        patch_x64_jump(dsc_find_export(libdyld_mh, "_dlopen", 0),
+                       (void *)catarsis_foreign_dlopen);
+        patch_x64_jump(dsc_find_export(libdyld_mh, "_dlclose", 0),
+                       (void *)catarsis_ret_zero);
+        patch_x64_jump(dsc_find_export(libdyld_mh, "_dladdr", 0),
+                       (void *)dlsym(RTLD_DEFAULT, "dladdr"));
+        patch_x64_jump(dsc_find_export(libdyld_mh, "__dyld_image_count", 0),
+                       (void *)catarsis_dyld_image_count);
+        patch_x64_jump(dsc_find_export(libdyld_mh, "__dyld_get_image_header", 0),
+                       (void *)catarsis_dyld_get_image_header);
+        patch_x64_jump(dsc_find_export(libdyld_mh, "__dyld_get_image_name", 0),
+                       (void *)catarsis_dyld_get_image_name);
+        patch_x64_jump(dsc_find_export(libdyld_mh, "__dyld_get_image_vmaddr_slide", 0),
+                       (void *)catarsis_ret_zero);
+        patch_x64_jump(dsc_find_export(libdyld_mh, "_dyld_process_is_restricted", 0),
+                       (void *)catarsis_ret_false);
+        patch_x64_jump(dsc_find_export(libdyld_mh, "_dyld_has_inserted_or_interposing_libraries", 0),
+                       (void *)catarsis_ret_false);
+        patch_x64_jump(dsc_find_export(libdyld_mh, "_dyld_get_program_min_os_version", 0),
+                       (void *)catarsis_ret_sdk_ver);
+        patch_x64_jump(dsc_find_export(libdyld_mh, "__dyld_find_unwind_sections", 0),
+                       (void *)catarsis_dyld_find_unwind_sections);
+        patch_x64_jump(dsc_find_export(libdyld_mh, "_dyld_get_sdk_version", 0),
+                       (void *)catarsis_ret_sdk_ver);
+        patch_x64_jump(dsc_find_export(libdyld_mh, "__NSGetExecutablePath", 0),
+                       (void *)catarsis_NSGetExecutablePath);
+        patch_x64_jump(dsc_find_export(libdyld_mh, "__dyld_register_func_for_add_image", 0),
+                       (void *)catarsis_ret_zero);
+        patch_x64_jump(dsc_find_export(libdyld_mh, "__dyld_register_func_for_remove_image", 0),
+                       (void *)catarsis_ret_zero);
     }
 
     if (g_verbose) {
@@ -955,6 +1286,25 @@ static void bridge_foreign_crt_to_host(int app_argc, char **app_argv, char **env
                 if (g_verbose) fprintf(stderr, "[loader] uniqued %zu target __objc_selrefs via macOS 14 libobjc\n", n);
             }
         }
+    }
+
+    // Initialize macOS 14.6.1 CoreFoundation & Foundation!
+    const struct mach_header_64 *cf_mh = dsc_find_image("/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation");
+    if (cf_mh) {
+        run_image_initializers(cf_mh, "CoreFoundation");
+        if (g_verbose) fprintf(stderr, "[loader] macOS 14.6.1 CoreFoundation initialized!\n");
+    }
+    const struct mach_header_64 *fnd_mh = dsc_find_image("/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation");
+    if (fnd_mh) {
+        run_image_initializers(fnd_mh, "Foundation");
+        if (g_verbose) fprintf(stderr, "[loader] macOS 14.6.1 Foundation initialized!\n");
+    }
+    // Run ObjC +load & category attachment via macOS 14 libobjc load_images(&info)
+    if (g_objc_load_images) {
+        for (uint32_t i = 0; i < g_mapped_count; i++) {
+            g_objc_load_images(&g_mapped_infos[i]);
+        }
+        if (g_verbose) fprintf(stderr, "[loader] ran ObjC load_images for %u images!\n", g_mapped_count);
     }
 }
 
@@ -1234,7 +1584,19 @@ static int load_and_run(const char *exe_path, int app_argc, char **app_argv, cha
     return entry(app_argc, app_argv, envp);
 }
 
+static void catarsis_sig_handler(int sig) {
+    void *bt[32];
+    int n = backtrace(bt, 32);
+    fprintf(stderr, "\n[loader] caught signal %d, backtrace (%d frames):\n", sig, n);
+    for (int i = 0; i < n; i++) {
+        fprintf(stderr, "  #%d %p\n", i, bt[i]);
+    }
+    _exit(128 + sig);
+}
+
 int main(int argc, char **argv, char **envp) {
+    signal(SIGABRT, catarsis_sig_handler);
+    signal(SIGSEGV, catarsis_sig_handler);
     const char *dsc_path = getenv("CATARSIS_DSC");
     char default_dsc[PATH_MAX];
     if (!dsc_path || !dsc_path[0]) {
