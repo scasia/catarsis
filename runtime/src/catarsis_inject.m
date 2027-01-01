@@ -5,7 +5,10 @@
 #import <objc/runtime.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
 #include <os/lock.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -95,6 +98,65 @@ static int catarsis_sysctlbyname(const char *name, void *oldp, size_t *oldlenp,
     return sysctlbyname(name, oldp, oldlenp, newp, newlen);
 }
 
+// ---------------------------------------------------------------------------
+// 2b. Interpose _dyld_is_memory_immutable for macOS 11+ small ObjC method lists
+//     in dlopen()'d bundles/plugins (e.g. Electron .node addons like GitHub Desktop's
+//     desktop-notifications.node). Catalina's libobjc already supports small method
+//     lists, but aborts if _dyld_is_memory_immutable returns false on dlopen'd images.
+//     We track non-DSC Mach-O segment ranges via _dyld_register_func_for_add_image
+//     so lookups are 100% lock-free (calling dladdr() here deadlocks with libobjc)
+//     and never return true for stack/heap buffers (which breaks __sel_registerName).
+// ---------------------------------------------------------------------------
+#define CATARSIS_MAX_IMG_RANGES 4096
+static struct {
+    uintptr_t start;
+    uintptr_t end;
+} g_img_ranges[CATARSIS_MAX_IMG_RANGES];
+static _Atomic uint32_t g_img_range_count = 0;
+
+static void catarsis_on_add_image(const struct mach_header *mh, intptr_t vmaddr_slide) {
+    if (!mh || mh->magic != MH_MAGIC_64) return;
+    // Skip dyld shared cache images (Catalina's _dyld_is_memory_immutable already handles them)
+    if ((uintptr_t)mh >= 0x7fff00000000ULL) return;
+    const struct mach_header_64 *mh64 = (const struct mach_header_64 *)mh;
+    const uint8_t *cmd = (const uint8_t *)(mh64 + 1);
+    for (uint32_t i = 0; i < mh64->ncmds; i++) {
+        const struct load_command *lc = (const struct load_command *)cmd;
+        if (lc->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
+            if (seg->vmsize > 0 &&
+                strcmp(seg->segname, "__PAGEZERO") != 0 &&
+                strcmp(seg->segname, "__LINKEDIT") != 0) {
+                uintptr_t start = (uintptr_t)seg->vmaddr + (uintptr_t)vmaddr_slide;
+                uintptr_t end = start + (uintptr_t)seg->vmsize;
+                uint32_t idx = atomic_load_explicit(&g_img_range_count, memory_order_relaxed);
+                if (idx < CATARSIS_MAX_IMG_RANGES) {
+                    g_img_ranges[idx].start = start;
+                    g_img_ranges[idx].end = end;
+                    atomic_store_explicit(&g_img_range_count, idx + 1, memory_order_release);
+                }
+            }
+        }
+        cmd += lc->cmdsize;
+    }
+}
+
+extern bool _dyld_is_memory_immutable(const void *addr, size_t length);
+static bool catarsis_dyld_is_memory_immutable(const void *addr, size_t length) {
+    if (_dyld_is_memory_immutable(addr, length)) return true;
+    if (!addr) return false;
+    uintptr_t a = (uintptr_t)addr;
+    uintptr_t a_end = a + length;
+    if (a_end < a) return false;
+    uint32_t count = atomic_load_explicit(&g_img_range_count, memory_order_acquire);
+    for (uint32_t i = 0; i < count; i++) {
+        if (a >= g_img_ranges[i].start && a_end <= g_img_ranges[i].end) {
+            return true;
+        }
+    }
+    return false;
+}
+
 __attribute__((used, section("__DATA,__interpose")))
 static struct {
     const void *replacement;
@@ -103,6 +165,7 @@ static struct {
     { (const void *)catarsis_sysctlbyname, (const void *)sysctlbyname },
     { (const void *)catarsis_CFBundleGetInfoDictionary, (const void *)CFBundleGetInfoDictionary },
     { (const void *)catarsis_CFBundleGetValueForInfoDictionaryKey, (const void *)CFBundleGetValueForInfoDictionaryKey },
+    { (const void *)catarsis_dyld_is_memory_immutable, (const void *)_dyld_is_memory_immutable },
 };
 
 // ---------------------------------------------------------------------------
@@ -348,6 +411,7 @@ static void catarsis_init(void) {
     if (dbg && dbg[0] && strcmp(dbg, "0") != 0) {
         g_debug = 1;
     }
+    _dyld_register_func_for_add_image(catarsis_on_add_image);
     setup_os_spoof();
     patch_metal_class("_MTLDevice");
     patch_metal_class("MTLIOAccelDevice");
