@@ -754,6 +754,7 @@ static void catarsis_is_gen_set_decos(id self, SEL _cmd, NSArray *decos) {
 
 static id (*orig_ws_url_for_app)(id, SEL, NSURL *) = NULL;
 static BOOL (*orig_ws_open_url)(id, SEL, NSURL *) = NULL;
+static id (*orig_ws_launch_app_url)(id, SEL, NSURL *, NSUInteger, NSDictionary *, NSError **) = NULL;
 static id (*orig_ws_open_urls_app_opts)(id, SEL, NSArray *, NSURL *, NSUInteger, NSDictionary *, NSError **) = NULL;
 static void (*orig_ws_open_url_cfg)(id, SEL, NSURL *, id, void (^)(id, NSError *)) = NULL;
 
@@ -785,6 +786,24 @@ static BOOL catarsis_ws_open_url(id self, SEL _cmd, NSURL *url) {
         }
     }
     return ok;
+}
+
+static id catarsis_ws_launch_app_url(id self, SEL _cmd, NSURL *url, NSUInteger options,
+                                     NSDictionary *config, NSError **error) {
+    char app_path[PATH_MAX];
+    if (url && app_url_needs_catarsis((__bridge CFURLRef)url, app_path, sizeof(app_path))) {
+        if (launch_via_catarsis(app_path, NULL) == noErr) {
+            if (error) *error = nil;
+            Class runningAppCls = objc_getClass("NSRunningApplication");
+            if (runningAppCls) {
+                id cur = ((id (*)(id, SEL))objc_msgSend)(
+                    (id)runningAppCls, sel_registerName("currentApplication"));
+                if (cur) return cur;
+            }
+            return (id)kCFBooleanTrue;
+        }
+    }
+    return orig_ws_launch_app_url(self, _cmd, url, options, config, error);
 }
 
 static id catarsis_ws_open_urls_app_opts(id self, SEL _cmd, NSArray *urls, NSURL *appURL,
@@ -853,6 +872,8 @@ static void catarsis_try_swizzle_objc(void) {
             if (m1) orig_ws_url_for_app = (void *)method_setImplementation(m1, (IMP)catarsis_ws_url_for_app);
             Method m2 = class_getInstanceMethod(wsCls, sel_registerName("openURL:"));
             if (m2) orig_ws_open_url = (void *)method_setImplementation(m2, (IMP)catarsis_ws_open_url);
+            Method m2b = class_getInstanceMethod(wsCls, sel_registerName("launchApplicationAtURL:options:configuration:error:"));
+            if (m2b) orig_ws_launch_app_url = (void *)method_setImplementation(m2b, (IMP)catarsis_ws_launch_app_url);
             Method m3 = class_getInstanceMethod(wsCls, sel_registerName("openURLs:withApplicationAtURL:options:configuration:error:"));
             if (m3) orig_ws_open_urls_app_opts = (void *)method_setImplementation(m3, (IMP)catarsis_ws_open_urls_app_opts);
             Method m4 = class_getInstanceMethod(wsCls, sel_registerName("openURL:configuration:completionHandler:"));

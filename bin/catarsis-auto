@@ -61,12 +61,12 @@ def update_zshrc(enable: bool):
 
 def enable_gui():
     os.makedirs(os.path.dirname(AGENT_PLIST), exist_ok=True)
-    # Set launchd env AND restart Finder/Dock/iconservicesagent at login so they
+    # Set launchd env AND restart Finder/Dock/Spotlight/iconservicesagent at login so they
     # always inherit DYLD_INSERT_LIBRARIES even if they launched before the agent.
     boot_cmd = (
         f'/bin/launchctl setenv DYLD_INSERT_LIBRARIES "{AUTO_DYLIB}" && '
         f'/usr/bin/killall -9 iconservicesagent 2>/dev/null; '
-        f'/usr/bin/killall Finder Dock 2>/dev/null; true'
+        f'/usr/bin/killall Finder Dock Spotlight 2>/dev/null; true'
     )
     plist = {
         "Label": AGENT_LABEL,
@@ -78,9 +78,9 @@ def enable_gui():
     subprocess.run(["launchctl", "unload", AGENT_PLIST], stderr=subprocess.DEVNULL)
     subprocess.check_call(["launchctl", "load", AGENT_PLIST])
     subprocess.check_call(["launchctl", "setenv", "DYLD_INSERT_LIBRARIES", AUTO_DYLIB])
-    # Restart Finder, Dock, and iconservicesagent so they pick up the new launchd env immediately
+    # Restart Finder, Dock, Spotlight, and iconservicesagent so they pick up the new launchd env immediately
     subprocess.run(["killall", "-9", "iconservicesagent"], stderr=subprocess.DEVNULL)
-    subprocess.run(["killall", "Finder", "Dock"], stderr=subprocess.DEVNULL)
+    subprocess.run(["killall", "Finder", "Dock", "Spotlight"], stderr=subprocess.DEVNULL)
 
 
 def disable_gui():
@@ -94,7 +94,7 @@ def disable_gui():
     if cur == AUTO_DYLIB:
         subprocess.run(["launchctl", "unsetenv", "DYLD_INSERT_LIBRARIES"], stderr=subprocess.DEVNULL)
         subprocess.run(["killall", "-9", "iconservicesagent"], stderr=subprocess.DEVNULL)
-        subprocess.run(["killall", "Finder", "Dock"], stderr=subprocess.DEVNULL)
+        subprocess.run(["killall", "Finder", "Dock", "Spotlight"], stderr=subprocess.DEVNULL)
 
 
 def show_status():
@@ -111,13 +111,15 @@ def show_status():
     print(f"Shell `open` hook: {'ENABLED' if zshrc_on else 'DISABLED'} ({ZSHRC})")
     print(f"GUI LaunchAgent:   {'ENABLED' if agent_on else 'DISABLED'} ({AGENT_PLIST})")
     print(f"launchd DYLD env:  {gui_env or '(unset)'}")
-    # Check if live Finder process has libcatarsis_auto.dylib loaded
-    finder_pid = subprocess.run(["pgrep", "-x", "Finder"], capture_output=True, text=True).stdout.strip().splitlines()
-    finder_loaded = False
-    if finder_pid:
-        vm = subprocess.run(["vmmap", finder_pid[0]], capture_output=True, text=True).stdout
-        finder_loaded = "libcatarsis_auto.dylib" in vm
-    print(f"Finder hooked:     {'YES' if finder_loaded else 'NO (run catarsis-auto enable)'}")
+    # Check if live Finder and Spotlight processes have libcatarsis_auto.dylib loaded
+    for proc_name in ("Finder", "Spotlight"):
+        pids = subprocess.run(["pgrep", "-x", proc_name], capture_output=True, text=True).stdout.strip().splitlines()
+        loaded = False
+        if pids:
+            vm = subprocess.run(["vmmap", pids[0]], capture_output=True, text=True).stdout
+            loaded = "libcatarsis_auto.dylib" in vm
+        label = f"{proc_name} hooked:"
+        print(f"{label:<19}{'YES' if loaded else 'NO (run catarsis-auto enable)'}")
 
 
 def main():
