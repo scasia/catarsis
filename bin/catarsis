@@ -26,6 +26,7 @@ RUNTIME_DIR = os.path.join(ROOT_DIR, "runtime")
 MISSING_FW_DIR = os.path.join(RUNTIME_DIR, "missing_frameworks")
 SYMBOLS_DYLIB = os.path.join(RUNTIME_DIR, "libcatarsis_symbols.dylib")
 INJECT_DYLIB = os.path.join(RUNTIME_DIR, "libcatarsis_inject.dylib")
+AUTO_DYLIB = os.path.join(RUNTIME_DIR, "libcatarsis_auto.dylib")
 
 
 def resolve_target(target):
@@ -168,6 +169,8 @@ def main():
 
     env["DYLD_FALLBACK_FRAMEWORK_PATH"] = MISSING_FW_DIR
     inserts = [INJECT_DYLIB]
+    if os.path.exists(AUTO_DYLIB):
+        inserts.append(AUTO_DYLIB)
     if use_flat:
         env["DYLD_FORCE_FLAT_NAMESPACE"] = "1"
         inserts.append(SYMBOLS_DYLIB)

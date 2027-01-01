@@ -12,8 +12,10 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <libproc.h>
 #include <limits.h>
 #include <mach-o/fat.h>
 #include <mach-o/loader.h>
@@ -268,8 +270,275 @@ static OSStatus launch_via_catarsis(const char *app_path, CFArrayRef doc_urls) {
 }
 
 // ---------------------------------------------------------------------------
+// 1b. Custom URL scheme fallback (e.g. x-github-desktop-auth://, discord://)
+//     LaunchServices hides apps with LSMinimumSystemVersion > 10.15.7 from
+//     URL-scheme lookups and returns kLSApplicationNotFoundErr (-10814).
+//     We scan /Applications and ~/Applications Info.plist CFBundleURLTypes
+//     only as a fallback when LaunchServices fails, then deliver a standard
+//     GURL Apple Event (launching via catarsis first if not running).
+// ---------------------------------------------------------------------------
+static bool is_builtin_web_scheme(const char *s) {
+    if (!s || !s[0]) return true;
+    static const char *const skip[] = {
+        "file", "http", "https", "about", "data", "javascript", "blob",
+        "mailto", "ftp", "ws", "wss", "tel", "sms", "facetime", "maps", NULL
+    };
+    for (int i = 0; skip[i]; i++) {
+        if (strcasecmp(s, skip[i]) == 0) return true;
+    }
+    return false;
+}
+
+static bool scan_dir_for_url_scheme(const char *dir_path, const char *scheme,
+                                    char *out_app_path, size_t out_app_len,
+                                    char *out_bundle_id, size_t out_bid_len) {
+    DIR *d = opendir(dir_path);
+    if (!d) return false;
+    struct dirent *ent;
+    bool found = false;
+    while (!found && (ent = readdir(d)) != NULL) {
+        size_t nlen = strlen(ent->d_name);
+        if (nlen < 5 || strcasecmp(ent->d_name + nlen - 4, ".app") != 0) continue;
+        char app_path[PATH_MAX];
+        char plist_path[PATH_MAX];
+        snprintf(app_path, sizeof(app_path), "%s/%s", dir_path, ent->d_name);
+        snprintf(plist_path, sizeof(plist_path), "%s/Contents/Info.plist", app_path);
+        CFURLRef plist_url = CFURLCreateFromFileSystemRepresentation(
+            kCFAllocatorDefault, (const UInt8 *)plist_path, (CFIndex)strlen(plist_path), false);
+        if (!plist_url) continue;
+        CFReadStreamRef stream = CFReadStreamCreateWithFile(kCFAllocatorDefault, plist_url);
+        CFRelease(plist_url);
+        if (!stream) continue;
+        if (CFReadStreamOpen(stream)) {
+            CFPropertyListRef plist = CFPropertyListCreateWithStream(
+                kCFAllocatorDefault, stream, 0, kCFPropertyListImmutable, NULL, NULL);
+            CFReadStreamClose(stream);
+            if (plist && CFGetTypeID(plist) == CFDictionaryGetTypeID()) {
+                CFDictionaryRef dict = (CFDictionaryRef)plist;
+                CFTypeRef urlTypes = CFDictionaryGetValue(dict, CFSTR("CFBundleURLTypes"));
+                if (urlTypes && CFGetTypeID(urlTypes) == CFArrayGetTypeID()) {
+                    CFArrayRef typesArr = (CFArrayRef)urlTypes;
+                    CFIndex tc = CFArrayGetCount(typesArr);
+                    for (CFIndex i = 0; i < tc && !found; i++) {
+                        CFTypeRef item = CFArrayGetValueAtIndex(typesArr, i);
+                        if (!item || CFGetTypeID(item) != CFDictionaryGetTypeID()) continue;
+                        CFTypeRef schemes = CFDictionaryGetValue((CFDictionaryRef)item, CFSTR("CFBundleURLSchemes"));
+                        if (!schemes || CFGetTypeID(schemes) != CFArrayGetTypeID()) continue;
+                        CFArrayRef schArr = (CFArrayRef)schemes;
+                        CFIndex sc = CFArrayGetCount(schArr);
+                        for (CFIndex j = 0; j < sc; j++) {
+                            CFTypeRef sObj = CFArrayGetValueAtIndex(schArr, j);
+                            if (!sObj || CFGetTypeID(sObj) != CFStringGetTypeID()) continue;
+                            char sbuf[128] = {0};
+                            if (CFStringGetCString((CFStringRef)sObj, sbuf, sizeof(sbuf), kCFStringEncodingUTF8) &&
+                                strcasecmp(sbuf, scheme) == 0) {
+                                found = true;
+                                if (out_app_path && out_app_len > 0) {
+                                    strlcpy(out_app_path, app_path, out_app_len);
+                                }
+                                if (out_bundle_id && out_bid_len > 0) {
+                                    out_bundle_id[0] = '\0';
+                                    CFTypeRef bid = CFDictionaryGetValue(dict, CFSTR("CFBundleIdentifier"));
+                                    if (bid && CFGetTypeID(bid) == CFStringGetTypeID()) {
+                                        CFStringGetCString((CFStringRef)bid, out_bundle_id, (CFIndex)out_bid_len, kCFStringEncodingUTF8);
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if (plist) CFRelease(plist);
+        }
+        CFRelease(stream);
+    }
+    closedir(d);
+    return found;
+}
+
+static bool find_app_for_url_scheme(const char *scheme,
+                                    char *out_app_path, size_t out_app_len,
+                                    char *out_bundle_id, size_t out_bid_len) {
+    if (is_builtin_web_scheme(scheme)) return false;
+    if (scan_dir_for_url_scheme("/Applications", scheme, out_app_path, out_app_len, out_bundle_id, out_bid_len)) {
+        return true;
+    }
+    const char *home = getenv("HOME");
+    if (home && home[0]) {
+        char user_apps[PATH_MAX];
+        snprintf(user_apps, sizeof(user_apps), "%s/Applications", home);
+        if (scan_dir_for_url_scheme(user_apps, scheme, out_app_path, out_app_len, out_bundle_id, out_bid_len)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool extract_custom_scheme(CFURLRef url, char *scheme_buf, size_t scheme_len,
+                                  char *full_buf, size_t full_len) {
+    if (!url || CFGetTypeID(url) != CFURLGetTypeID()) return false;
+    CFStringRef cfScheme = CFURLCopyScheme(url);
+    if (!cfScheme) return false;
+    bool ok = CFStringGetCString(cfScheme, scheme_buf, (CFIndex)scheme_len, kCFStringEncodingUTF8);
+    CFRelease(cfScheme);
+    if (!ok || is_builtin_web_scheme(scheme_buf)) return false;
+    if (full_buf && full_len > 0) {
+        CFStringRef cfFull = CFURLGetString(url);
+        if (!cfFull || !CFStringGetCString(cfFull, full_buf, (CFIndex)full_len, kCFStringEncodingUTF8)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static pid_t find_running_pid_for_app(const char *app_path) {
+    char prefix[PATH_MAX];
+    snprintf(prefix, sizeof(prefix), "%s/Contents/MacOS/", app_path);
+    size_t plen = strlen(prefix);
+    int bytes = proc_listpids(PROC_ALL_PIDS, 0, NULL, 0);
+    if (bytes <= 0) return 0;
+    size_t cap = (size_t)bytes / sizeof(pid_t) + 64;
+    pid_t *pids = (pid_t *)malloc(cap * sizeof(pid_t));
+    if (!pids) return 0;
+    int got = proc_listpids(PROC_ALL_PIDS, 0, pids, (int)(cap * sizeof(pid_t)));
+    int count = (got > 0) ? (got / (int)sizeof(pid_t)) : 0;
+    pid_t found = 0;
+    char pbuf[PROC_PIDPATHINFO_MAXSIZE];
+    for (int i = 0; i < count; i++) {
+        if (pids[i] <= 0) continue;
+        if (proc_pidpath(pids[i], pbuf, sizeof(pbuf)) > 0) {
+            if (strncmp(pbuf, prefix, plen) == 0) {
+                found = pids[i];
+                break;
+            }
+        }
+    }
+    free(pids);
+    return found;
+}
+
+static OSStatus send_gurl_apple_event(pid_t pid, const char *url_str) {
+    AEAddressDesc target = { typeNull, NULL };
+    AppleEvent evt = { typeNull, NULL };
+    OSStatus err = AECreateDesc(typeKernelProcessID, &pid, sizeof(pid), &target);
+    if (err != noErr) return err;
+    err = AECreateAppleEvent(kInternetEventClass, kAEGetURL, &target,
+                             kAutoGenerateReturnID, kAnyTransactionID, &evt);
+    AEDisposeDesc(&target);
+    if (err != noErr) return err;
+    err = AEPutParamPtr(&evt, keyDirectObject, typeUTF8Text, url_str, (Size)strlen(url_str));
+    if (err == noErr) {
+        err = AESendMessage(&evt, NULL, kAENoReply, kAEDefaultTimeout);
+    }
+    AEDisposeDesc(&evt);
+
+    // Bring target app to front if AppKit/NSRunningApplication is loaded
+    Class runningAppCls = objc_getClass("NSRunningApplication");
+    if (runningAppCls) {
+        id app = ((id (*)(id, SEL, pid_t))objc_msgSend)(
+            (id)runningAppCls, sel_registerName("runningApplicationWithProcessIdentifier:"), pid);
+        if (app) {
+            // NSApplicationActivateIgnoringOtherApps = 1 << 1 = 2
+            ((BOOL (*)(id, SEL, NSUInteger))objc_msgSend)(
+                app, sel_registerName("activateWithOptions:"), 2);
+        }
+    }
+    return err;
+}
+
+static OSStatus open_custom_scheme_url(CFURLRef url) {
+    char scheme[128] = {0};
+    char full_url[4096] = {0};
+    if (!extract_custom_scheme(url, scheme, sizeof(scheme), full_url, sizeof(full_url))) {
+        return kLSApplicationNotFoundErr;
+    }
+    char app_path[PATH_MAX] = {0};
+    char bundle_id[256] = {0};
+    if (!find_app_for_url_scheme(scheme, app_path, sizeof(app_path), bundle_id, sizeof(bundle_id))) {
+        return kLSApplicationNotFoundErr;
+    }
+
+    pid_t pid = find_running_pid_for_app(app_path);
+    if (pid <= 0) {
+        if (launch_via_catarsis(app_path, NULL) != noErr) {
+            return -1;
+        }
+        for (int i = 0; i < 30; i++) {
+            usleep(100000);
+            pid = find_running_pid_for_app(app_path);
+            if (pid > 0) {
+                usleep(400000);
+                break;
+            }
+        }
+    }
+    if (pid <= 0) return -1;
+
+    OSStatus st = send_gurl_apple_event(pid, full_url);
+    const char *dbg = getenv("CATARSIS_DEBUG");
+    if (dbg && dbg[0] && strcmp(dbg, "0") != 0) {
+        fprintf(stderr, "[Catarsis-Auto] Delivered %s:// URL to %s (pid=%d, st=%d)\n",
+                scheme, app_path, pid, (int)st);
+    }
+    return st;
+}
+
+// ---------------------------------------------------------------------------
 // 1. Interposed LaunchServices functions
 // ---------------------------------------------------------------------------
+static CFURLRef catarsis_LSCopyDefaultApplicationURLForURL(CFURLRef inURL, LSRolesMask inRoleMask, CFErrorRef *outError) {
+    CFURLRef res = LSCopyDefaultApplicationURLForURL(inURL, inRoleMask, outError);
+    if (res) return res;
+    char scheme[128] = {0};
+    char app_path[PATH_MAX] = {0};
+    if (extract_custom_scheme(inURL, scheme, sizeof(scheme), NULL, 0) &&
+        find_app_for_url_scheme(scheme, app_path, sizeof(app_path), NULL, 0)) {
+        if (outError && *outError) {
+            CFRelease(*outError);
+            *outError = NULL;
+        }
+        return CFURLCreateFromFileSystemRepresentation(
+            kCFAllocatorDefault, (const UInt8 *)app_path, (CFIndex)strlen(app_path), true);
+    }
+    return NULL;
+}
+
+static CFArrayRef catarsis_LSCopyApplicationURLsForURL(CFURLRef inURL, LSRolesMask inRoleMask) {
+    CFArrayRef res = LSCopyApplicationURLsForURL(inURL, inRoleMask);
+    if (res && CFArrayGetCount(res) > 0) return res;
+    char scheme[128] = {0};
+    char app_path[PATH_MAX] = {0};
+    if (extract_custom_scheme(inURL, scheme, sizeof(scheme), NULL, 0) &&
+        find_app_for_url_scheme(scheme, app_path, sizeof(app_path), NULL, 0)) {
+        if (res) CFRelease(res);
+        CFURLRef appURL = CFURLCreateFromFileSystemRepresentation(
+            kCFAllocatorDefault, (const UInt8 *)app_path, (CFIndex)strlen(app_path), true);
+        if (appURL) {
+            const void *vals[1] = { appURL };
+            CFArrayRef arr = CFArrayCreate(kCFAllocatorDefault, vals, 1, &kCFTypeArrayCallBacks);
+            CFRelease(appURL);
+            return arr;
+        }
+    }
+    return res;
+}
+
+static CFStringRef catarsis_LSCopyDefaultHandlerForURLScheme(CFStringRef inURLScheme) {
+    CFStringRef res = LSCopyDefaultHandlerForURLScheme(inURLScheme);
+    if (res) return res;
+    if (inURLScheme && CFGetTypeID(inURLScheme) == CFStringGetTypeID()) {
+        char scheme[128] = {0};
+        char bundle_id[256] = {0};
+        if (CFStringGetCString(inURLScheme, scheme, sizeof(scheme), kCFStringEncodingUTF8) &&
+            find_app_for_url_scheme(scheme, NULL, 0, bundle_id, sizeof(bundle_id)) &&
+            bundle_id[0]) {
+            return CFStringCreateWithCString(kCFAllocatorDefault, bundle_id, kCFStringEncodingUTF8);
+        }
+    }
+    return NULL;
+}
+
 static OSStatus catarsis_LSOpenCFURLRef(CFURLRef inURL, CFURLRef *outLaunchedURL) {
     char app_path[PATH_MAX];
     if (app_url_needs_catarsis(inURL, app_path, sizeof(app_path))) {
@@ -281,7 +550,13 @@ static OSStatus catarsis_LSOpenCFURLRef(CFURLRef inURL, CFURLRef *outLaunchedURL
             return noErr;
         }
     }
-    return LSOpenCFURLRef(inURL, outLaunchedURL);
+    OSStatus st = LSOpenCFURLRef(inURL, outLaunchedURL);
+    if (st == kLSApplicationNotFoundErr || st == kLSIncompatibleSystemVersionErr) {
+        if (open_custom_scheme_url(inURL) == noErr) {
+            return noErr;
+        }
+    }
+    return st;
 }
 
 static OSStatus catarsis_LSOpenFromURLSpec(const LSLaunchURLSpec *inLaunchSpec, CFURLRef *outLaunchedURL) {
@@ -310,7 +585,16 @@ static OSStatus catarsis_LSOpenFromURLSpec(const LSLaunchURLSpec *inLaunchSpec, 
             }
         }
     }
-    return LSOpenFromURLSpec(inLaunchSpec, outLaunchedURL);
+    OSStatus st = LSOpenFromURLSpec(inLaunchSpec, outLaunchedURL);
+    if ((st == kLSApplicationNotFoundErr || st == kLSIncompatibleSystemVersionErr) &&
+        inLaunchSpec && !inLaunchSpec->appURL && inLaunchSpec->itemURLs &&
+        CFArrayGetCount(inLaunchSpec->itemURLs) == 1) {
+        CFURLRef first = (CFURLRef)CFArrayGetValueAtIndex(inLaunchSpec->itemURLs, 0);
+        if (first && open_custom_scheme_url(first) == noErr) {
+            return noErr;
+        }
+    }
+    return st;
 }
 
 static OSStatus catarsis_LSOpenURLsWithRole(
@@ -330,7 +614,15 @@ static OSStatus catarsis_LSOpenURLsWithRole(
             }
         }
     }
-    return LSOpenURLsWithRole(inURLs, inRole, inAEParam, inAppParams, outPSNs, inMaxPSNCount);
+    OSStatus st = LSOpenURLsWithRole(inURLs, inRole, inAEParam, inAppParams, outPSNs, inMaxPSNCount);
+    if ((st == kLSApplicationNotFoundErr || st == kLSIncompatibleSystemVersionErr) &&
+        inURLs && CFArrayGetCount(inURLs) == 1) {
+        CFURLRef first = (CFURLRef)CFArrayGetValueAtIndex(inURLs, 0);
+        if (first && open_custom_scheme_url(first) == noErr) {
+            return noErr;
+        }
+    }
+    return st;
 }
 
 __attribute__((used, section("__DATA,__interpose")))
@@ -338,6 +630,9 @@ static struct {
     const void *replacement;
     const void *original;
 } catarsis_auto_interposes[] = {
+    { (const void *)catarsis_LSCopyDefaultApplicationURLForURL, (const void *)LSCopyDefaultApplicationURLForURL },
+    { (const void *)catarsis_LSCopyApplicationURLsForURL, (const void *)LSCopyApplicationURLsForURL },
+    { (const void *)catarsis_LSCopyDefaultHandlerForURLScheme, (const void *)LSCopyDefaultHandlerForURLScheme },
     { (const void *)catarsis_LSOpenCFURLRef, (const void *)LSOpenCFURLRef },
     { (const void *)catarsis_LSOpenFromURLSpec, (const void *)LSOpenFromURLSpec },
     { (const void *)catarsis_LSOpenURLsWithRole, (const void *)LSOpenURLsWithRole },
@@ -421,8 +716,49 @@ static void catarsis_is_gen_set_decos(id self, SEL _cmd, NSArray *decos) {
     orig_is_gen_set_decos(self, _cmd, filter_unsupported_decos(decos));
 }
 
+static id (*orig_ws_url_for_app)(id, SEL, NSURL *) = NULL;
+static BOOL (*orig_ws_open_url)(id, SEL, NSURL *) = NULL;
+
+static id catarsis_ws_url_for_app(id self, SEL _cmd, NSURL *url) {
+    id res = orig_ws_url_for_app(self, _cmd, url);
+    if (res || !url) return res;
+    char scheme[128] = {0};
+    char app_path[PATH_MAX] = {0};
+    if (extract_custom_scheme((__bridge CFURLRef)url, scheme, sizeof(scheme), NULL, 0) &&
+        find_app_for_url_scheme(scheme, app_path, sizeof(app_path), NULL, 0)) {
+        return [NSURL fileURLWithPath:[NSString stringWithUTF8String:app_path]];
+    }
+    return nil;
+}
+
+static BOOL catarsis_ws_open_url(id self, SEL _cmd, NSURL *url) {
+    if (url) {
+        char app_path[PATH_MAX];
+        if (app_url_needs_catarsis((__bridge CFURLRef)url, app_path, sizeof(app_path))) {
+            if (launch_via_catarsis(app_path, NULL) == noErr) {
+                return YES;
+            }
+        }
+    }
+    BOOL ok = orig_ws_open_url(self, _cmd, url);
+    if (!ok && url) {
+        if (open_custom_scheme_url((__bridge CFURLRef)url) == noErr) {
+            return YES;
+        }
+    }
+    return ok;
+}
+
 __attribute__((constructor))
 static void catarsis_auto_init(void) {
+    Class wsCls = objc_getClass("NSWorkspace");
+    if (wsCls) {
+        Method m1 = class_getInstanceMethod(wsCls, sel_registerName("URLForApplicationToOpenURL:"));
+        if (m1) orig_ws_url_for_app = (void *)method_setImplementation(m1, (IMP)catarsis_ws_url_for_app);
+        Method m2 = class_getInstanceMethod(wsCls, sel_registerName("openURL:"));
+        if (m2) orig_ws_open_url = (void *)method_setImplementation(m2, (IMP)catarsis_ws_open_url);
+    }
+
     Class lsBinding = objc_getClass("_LSConcreteBinding");
     if (lsBinding) {
         Method m1 = class_getInstanceMethod(lsBinding, sel_registerName("badge"));
