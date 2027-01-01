@@ -8,6 +8,7 @@ runtime/src/fw_*.c
 runtime/src/catarsis_symbols.m
 tools/cf2dyldinfo
 track2/dsc_mapper
+track2/catarsis_loader
 *.o
 *.dylib
 *.app/
