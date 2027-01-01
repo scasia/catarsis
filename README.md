@@ -1,8 +1,10 @@
 # Catarsis
 
-**Zero-patch compatibility layer for running modern macOS 11–15 `x86_64` apps on macOS 10.15.7 Catalina.**
+**Zero-patch (slopped) compatibility layer for running modern macOS 11–15 `x86_64` apps on macOS 10.15.7 Catalina.**
 
 Catarsis lets you launch untouched modern `.app` bundles (even straight off a read-only `.dmg`) on macOS Catalina without modifying app binaries, `Info.plist`, or `/System`. When auto-interception is enabled, apps that require newer macOS versions automatically launch through Catarsis—complete with the crossed-out icon badge removed—while stock Catalina apps continue to run completely untouched.
+
+btw if this tool helped u, u should star this repo ;3
 
 ![Catarsis running GitHub Desktop, Deezer, Discord, and Antigravity on macOS 10.15.7 Catalina](docs/screenshot.jpg)
 
