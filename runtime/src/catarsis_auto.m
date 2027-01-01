@@ -17,8 +17,10 @@
 #include <fcntl.h>
 #include <libproc.h>
 #include <limits.h>
+#include <mach-o/dyld.h>
 #include <mach-o/fat.h>
 #include <mach-o/loader.h>
+#include <os/lock.h>
 #include <spawn.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -559,7 +561,7 @@ static OSStatus catarsis_LSOpenCFURLRef(CFURLRef inURL, CFURLRef *outLaunchedURL
         }
     }
     OSStatus st = LSOpenCFURLRef(inURL, outLaunchedURL);
-    if (st == kLSApplicationNotFoundErr || st == kLSIncompatibleSystemVersionErr) {
+    if (st != noErr) {
         if (open_custom_scheme_url(inURL) == noErr) {
             return noErr;
         }
@@ -610,7 +612,7 @@ static OSStatus catarsis_LSOpenFromURLSpec(const LSLaunchURLSpec *inLaunchSpec, 
         }
     }
     OSStatus st = LSOpenFromURLSpec(inLaunchSpec, outLaunchedURL);
-    if ((st == kLSApplicationNotFoundErr || st == kLSIncompatibleSystemVersionErr) &&
+    if (st != noErr &&
         inLaunchSpec && !inLaunchSpec->appURL && inLaunchSpec->itemURLs &&
         CFArrayGetCount(inLaunchSpec->itemURLs) == 1) {
         CFURLRef first = (CFURLRef)CFArrayGetValueAtIndex(inLaunchSpec->itemURLs, 0);
@@ -639,7 +641,7 @@ static OSStatus catarsis_LSOpenURLsWithRole(
         }
     }
     OSStatus st = LSOpenURLsWithRole(inURLs, inRole, inAEParam, inAppParams, outPSNs, inMaxPSNCount);
-    if ((st == kLSApplicationNotFoundErr || st == kLSIncompatibleSystemVersionErr) &&
+    if (st != noErr &&
         inURLs && CFArrayGetCount(inURLs) == 1) {
         CFURLRef first = (CFURLRef)CFArrayGetValueAtIndex(inURLs, 0);
         if (first && open_custom_scheme_url(first) == noErr) {
@@ -649,11 +651,21 @@ static OSStatus catarsis_LSOpenURLsWithRole(
     return st;
 }
 
+static void catarsis_try_swizzle_objc(void);
+static void *catarsis_dlopen(const char *path, int mode) {
+    void *h = dlopen(path, mode);
+    if (h) {
+        catarsis_try_swizzle_objc();
+    }
+    return h;
+}
+
 __attribute__((used, section("__DATA,__interpose")))
 static struct {
     const void *replacement;
     const void *original;
 } catarsis_auto_interposes[] = {
+    { (const void *)catarsis_dlopen, (const void *)dlopen },
     { (const void *)catarsis_LSCopyDefaultApplicationURLForURL, (const void *)LSCopyDefaultApplicationURLForURL },
     { (const void *)catarsis_LSCopyApplicationURLsForURL, (const void *)LSCopyApplicationURLsForURL },
     { (const void *)catarsis_LSCopyDefaultHandlerForURLScheme, (const void *)LSCopyDefaultHandlerForURLScheme },
@@ -826,45 +838,74 @@ static void catarsis_ws_open_url_cfg(id self, SEL _cmd, NSURL *url, id config, v
     orig_ws_open_url_cfg(self, _cmd, url, config, completionHandler);
 }
 
+static os_unfair_lock g_swizzle_lock = OS_UNFAIR_LOCK_INIT;
+static bool g_ws_swizzled = false;
+static bool g_ls_swizzled = false;
+static bool g_is_swizzled = false;
+
+static void catarsis_try_swizzle_objc(void) {
+    if (g_ws_swizzled && g_ls_swizzled && g_is_swizzled) return;
+    os_unfair_lock_lock(&g_swizzle_lock);
+    if (!g_ws_swizzled) {
+        Class wsCls = objc_getClass("NSWorkspace");
+        if (wsCls) {
+            Method m1 = class_getInstanceMethod(wsCls, sel_registerName("URLForApplicationToOpenURL:"));
+            if (m1) orig_ws_url_for_app = (void *)method_setImplementation(m1, (IMP)catarsis_ws_url_for_app);
+            Method m2 = class_getInstanceMethod(wsCls, sel_registerName("openURL:"));
+            if (m2) orig_ws_open_url = (void *)method_setImplementation(m2, (IMP)catarsis_ws_open_url);
+            Method m3 = class_getInstanceMethod(wsCls, sel_registerName("openURLs:withApplicationAtURL:options:configuration:error:"));
+            if (m3) orig_ws_open_urls_app_opts = (void *)method_setImplementation(m3, (IMP)catarsis_ws_open_urls_app_opts);
+            Method m4 = class_getInstanceMethod(wsCls, sel_registerName("openURL:configuration:completionHandler:"));
+            if (m4) orig_ws_open_url_cfg = (void *)method_setImplementation(m4, (IMP)catarsis_ws_open_url_cfg);
+            g_ws_swizzled = true;
+        }
+    }
+
+    if (!g_ls_swizzled) {
+        Class lsBinding = objc_getClass("_LSConcreteBinding");
+        if (lsBinding) {
+            Method m1 = class_getInstanceMethod(lsBinding, sel_registerName("badge"));
+            if (m1) orig_ls_badge = (void *)method_setImplementation(m1, (IMP)catarsis_ls_badge);
+            Method m2 = class_getInstanceMethod(lsBinding, sel_registerName("applicationHasSupportedFormat"));
+            if (m2) orig_ls_supported_fmt = (void *)method_setImplementation(m2, (IMP)catarsis_ls_supported_fmt);
+            Method m3 = class_getInstanceMethod(lsBinding, sel_registerName("centerDecoration"));
+            if (m3) orig_ls_center_deco = (void *)method_setImplementation(m3, (IMP)catarsis_ls_center_deco);
+            g_ls_swizzled = true;
+        }
+    }
+
+    if (!g_is_swizzled) {
+        Class isDeco = objc_getClass("ISIconDecoration");
+        Class isIcon = objc_getClass("ISIcon");
+        Class isGenReq = objc_getClass("ISGenerationRequest");
+        if (isDeco || isIcon || isGenReq) {
+            if (isDeco) {
+                Method m = class_getInstanceMethod(isDeco, sel_registerName("initWithType:"));
+                if (m) orig_is_deco_init_type = (void *)method_setImplementation(m, (IMP)catarsis_is_deco_init_type);
+            }
+            if (isIcon) {
+                Method m = class_getInstanceMethod(isIcon, sel_registerName("iconWithDecorations:"));
+                if (m) orig_is_icon_with_decos = (void *)method_setImplementation(m, (IMP)catarsis_is_icon_with_decos);
+            }
+            if (isGenReq) {
+                Method m = class_getInstanceMethod(isGenReq, sel_registerName("setDecorations:"));
+                if (m) orig_is_gen_set_decos = (void *)method_setImplementation(m, (IMP)catarsis_is_gen_set_decos);
+            }
+            g_is_swizzled = true;
+        }
+    }
+    os_unfair_lock_unlock(&g_swizzle_lock);
+}
+
+static void catarsis_auto_on_add_image(const struct mach_header *mh, intptr_t slide) {
+    (void)mh; (void)slide;
+    if (!g_ws_swizzled || !g_ls_swizzled || !g_is_swizzled) {
+        catarsis_try_swizzle_objc();
+    }
+}
+
 __attribute__((constructor))
 static void catarsis_auto_init(void) {
-    Class wsCls = objc_getClass("NSWorkspace");
-    if (wsCls) {
-        Method m1 = class_getInstanceMethod(wsCls, sel_registerName("URLForApplicationToOpenURL:"));
-        if (m1) orig_ws_url_for_app = (void *)method_setImplementation(m1, (IMP)catarsis_ws_url_for_app);
-        Method m2 = class_getInstanceMethod(wsCls, sel_registerName("openURL:"));
-        if (m2) orig_ws_open_url = (void *)method_setImplementation(m2, (IMP)catarsis_ws_open_url);
-        Method m3 = class_getInstanceMethod(wsCls, sel_registerName("openURLs:withApplicationAtURL:options:configuration:error:"));
-        if (m3) orig_ws_open_urls_app_opts = (void *)method_setImplementation(m3, (IMP)catarsis_ws_open_urls_app_opts);
-        Method m4 = class_getInstanceMethod(wsCls, sel_registerName("openURL:configuration:completionHandler:"));
-        if (m4) orig_ws_open_url_cfg = (void *)method_setImplementation(m4, (IMP)catarsis_ws_open_url_cfg);
-    }
-
-    Class lsBinding = objc_getClass("_LSConcreteBinding");
-    if (lsBinding) {
-        Method m1 = class_getInstanceMethod(lsBinding, sel_registerName("badge"));
-        if (m1) orig_ls_badge = (void *)method_setImplementation(m1, (IMP)catarsis_ls_badge);
-        Method m2 = class_getInstanceMethod(lsBinding, sel_registerName("applicationHasSupportedFormat"));
-        if (m2) orig_ls_supported_fmt = (void *)method_setImplementation(m2, (IMP)catarsis_ls_supported_fmt);
-        Method m3 = class_getInstanceMethod(lsBinding, sel_registerName("centerDecoration"));
-        if (m3) orig_ls_center_deco = (void *)method_setImplementation(m3, (IMP)catarsis_ls_center_deco);
-    }
-
-    Class isDeco = objc_getClass("ISIconDecoration");
-    if (isDeco) {
-        Method m = class_getInstanceMethod(isDeco, sel_registerName("initWithType:"));
-        if (m) orig_is_deco_init_type = (void *)method_setImplementation(m, (IMP)catarsis_is_deco_init_type);
-    }
-
-    Class isIcon = objc_getClass("ISIcon");
-    if (isIcon) {
-        Method m = class_getInstanceMethod(isIcon, sel_registerName("iconWithDecorations:"));
-        if (m) orig_is_icon_with_decos = (void *)method_setImplementation(m, (IMP)catarsis_is_icon_with_decos);
-    }
-
-    Class isGenReq = objc_getClass("ISGenerationRequest");
-    if (isGenReq) {
-        Method m = class_getInstanceMethod(isGenReq, sel_registerName("setDecorations:"));
-        if (m) orig_is_gen_set_decos = (void *)method_setImplementation(m, (IMP)catarsis_is_gen_set_decos);
-    }
+    catarsis_try_swizzle_objc();
+    _dyld_register_func_for_add_image(catarsis_auto_on_add_image);
 }
